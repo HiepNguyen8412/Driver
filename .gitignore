@@ -1,0 +1,32 @@
+# Visual Studio temporary files & caches
+.vs/
+**/[Bb]in/
+**/[Oo]bj/
+**/*.VC.db
+**/*.VC.opendb
+**/*.ipch
+**/*.opendb
+
+# Intermediate build & symbol files
+*.obj
+*.iobj
+*.ipdb
+*.ilk
+*.tlog
+*.lastbuildstate
+*.unsuccessfulbuild
+*.idb
+*.pdb
+*.exp
+*.lib
+
+# Intermediate project build directories
+Driver-NCS/Driver/x64/
+Driver-NCS/UserMode/CLI/x64/
+Driver-NCS/UserMode/GUI/x64/
+Driver-NCS/x64/Debug/
+Driver-NCS/Driver/DlpMinifilter/
+Driver-NCS/Backups/V2.9/Source/Driver/x64/
+Driver-NCS/Backups/V2.9/Source/UserMode/CLI/x64/
+Driver-NCS/Backups/V2.9/Source/UserMode/GUI/x64/
+Driver-NCS/x64/Release/DlpMinifilter/Preview/obj/
