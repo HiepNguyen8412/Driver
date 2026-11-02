@@ -271,6 +271,12 @@ DlpQueueClassificationWorkerIfUnknown(
     _In_ PUSB_VOLUME_CONTEXT VolCtx
 );
 
+NTSTATUS
+DlpFindVolumeByName(
+    _In_ PCWSTR VolumeName,
+    _Out_ PFLT_VOLUME *OutVolume
+);
+
 VOID
 DlpRegisterUsbVolumeName(
     _In_ PCWSTR VolumeName

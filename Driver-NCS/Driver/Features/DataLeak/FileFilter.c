@@ -159,6 +159,15 @@ DlpPreCreate(
         return DlpDeny(Data, FltObjects);
     }
 
+    // Bỏ qua các thao tác mở trực tiếp đối tượng Volume (DASD / Volume Object) chỉ để đọc thông số.
+    // Tuyệt đối không chặn mở volume để bảo đảm Windows Explorer, Disk Management và các API
+    // quản lý volume của kernel hoạt động bình thường. (Thao tác ghi sector đã bị chặn ở trên).
+    if (Data->Iopb->TargetFileObject != NULL &&
+        FlagOn(Data->Iopb->TargetFileObject->Flags, FO_VOLUME_OPEN))
+    {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
     blockFileOpen = (InterlockedCompareExchange(&g_DlpData.BlockFileOpen, 0, 0) != 0);
     if (!blockFileOpen) {
         // Read-only: read-only opens also work for files and directories.

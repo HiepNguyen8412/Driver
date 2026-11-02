@@ -218,14 +218,13 @@ DlpPortMessageNotify(
 
         case DlpCmdQueryVolumeStatus:
             if (localCmd.VolumeDeviceName[0] != L'\0') {
-                UNICODE_STRING volName;
                 PFLT_VOLUME volume = NULL;
                 PUSB_VOLUME_CONTEXT ctx = NULL;
 
-                RtlInitUnicodeString(&volName, localCmd.VolumeDeviceName);
-
-                NTSTATUS queryStatus = FltGetVolumeFromName(g_DlpData.FilterHandle, &volName, &volume);
-                if (NT_SUCCESS(queryStatus)) {
+                // Tìm volume an toàn bằng FltEnumerateVolumes + VolumeContext mà KHÔNG mở file/volume.
+                // Tránh triệt để việc bị chính cơ chế Lockdown chặn trả về STATUS_ACCESS_DENIED (0xC0000022).
+                NTSTATUS queryStatus = DlpFindVolumeByName(localCmd.VolumeDeviceName, &volume);
+                if (NT_SUCCESS(queryStatus) && volume != NULL) {
                     queryStatus = FltGetVolumeContext(g_DlpData.FilterHandle, volume, (PFLT_CONTEXT *)&ctx);
                     if (NT_SUCCESS(queryStatus) && ctx != NULL) {
                         LONG64 state = InterlockedCompareExchange64(&ctx->CombinedPolicyState, 0, 0);

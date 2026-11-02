@@ -63,6 +63,127 @@ DlpSetVolumeProtection(
 }
 
 //
+// Tìm kiếm Volume bằng Tên mà KHÔNG mở file / volume (Tránh bị Lockdown chặn STATUS_ACCESS_DENIED)
+// Sử dụng FltEnumerateVolumes() và so khớp qua VolumeContext (đã lưu tên \Device\HarddiskVolumeX)
+// hoặc FltGetVolumeProperties(). An toàn 100% trong mọi chế độ bảo vệ.
+//
+NTSTATUS
+DlpFindVolumeByName(
+    _In_ PCWSTR VolumeName,
+    _Out_ PFLT_VOLUME *OutVolume
+)
+{
+    NTSTATUS status;
+    ULONG numberVolumes = 0;
+    PFLT_VOLUME *volumeList = NULL;
+    PFLT_VOLUME matchedVolume = NULL;
+
+    *OutVolume = NULL;
+
+    if (VolumeName == NULL || VolumeName[0] == L'\0' || g_DlpData.FilterHandle == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    //
+    // 1. Lấy số lượng volume hiện đang được Filter Manager quản lý
+    //
+    status = FltEnumerateVolumes(g_DlpData.FilterHandle, NULL, 0, &numberVolumes);
+    if (status != STATUS_BUFFER_TOO_SMALL || numberVolumes == 0) {
+        return STATUS_NOT_FOUND;
+    }
+
+    //
+    // 2. Cấp phát buffer danh sách volume
+    //
+    volumeList = (PFLT_VOLUME *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        numberVolumes * sizeof(PFLT_VOLUME),
+        DLP_POOL_TAG
+    );
+    if (volumeList == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    //
+    // 3. Liệt kê toàn bộ các volume
+    // FltEnumerateVolumes sẽ tăng reference count cho từng volume trong danh sách.
+    //
+    status = FltEnumerateVolumes(g_DlpData.FilterHandle, volumeList, numberVolumes, &numberVolumes);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(volumeList, DLP_POOL_TAG);
+        return status;
+    }
+
+    //
+    // 4. So khớp tên Volume mà KHÔNG cần mở volume bằng file I/O
+    //
+    for (ULONG i = 0; i < numberVolumes; i++) {
+        if (matchedVolume == NULL) {
+            BOOLEAN isMatch = FALSE;
+
+            // Cách 1: So khớp qua VolumeContext đã gắn sẵn trên volume
+            PUSB_VOLUME_CONTEXT ctx = NULL;
+            if (NT_SUCCESS(FltGetVolumeContext(g_DlpData.FilterHandle, volumeList[i], (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+                if (_wcsicmp(ctx->VolumeName, VolumeName) == 0) {
+                    isMatch = TRUE;
+                }
+                FltReleaseContext(ctx);
+            }
+
+            // Cách 2: Nếu chưa có context, lấy tên qua FltGetVolumeProperties (không sinh IRP_MJ_CREATE)
+            if (!isMatch) {
+                ULONG bytesNeeded = 0;
+                FltGetVolumeProperties(volumeList[i], NULL, 0, &bytesNeeded);
+                if (bytesNeeded > 0) {
+                    PFLT_VOLUME_PROPERTIES props = (PFLT_VOLUME_PROPERTIES)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED,
+                        bytesNeeded,
+                        DLP_POOL_TAG
+                    );
+                    if (props != NULL) {
+                        if (NT_SUCCESS(FltGetVolumeProperties(volumeList[i], props, bytesNeeded, &bytesNeeded))) {
+                            if (props->RealDeviceName.Buffer != NULL && props->RealDeviceName.Length > 0) {
+                                WCHAR devName[64];
+                                USHORT chars = props->RealDeviceName.Length / sizeof(WCHAR);
+                                if (chars >= 64) chars = 63;
+                                RtlCopyMemory(devName, props->RealDeviceName.Buffer, chars * sizeof(WCHAR));
+                                devName[chars] = L'\0';
+
+                                if (_wcsicmp(devName, VolumeName) == 0) {
+                                    isMatch = TRUE;
+                                }
+                            }
+                        }
+                        ExFreePoolWithTag(props, DLP_POOL_TAG);
+                    }
+                }
+            }
+
+            if (isMatch) {
+                matchedVolume = volumeList[i];
+            }
+        }
+
+        //
+        // Giải phóng reference của các volume không khớp.
+        // Volume khớp được giữ reference và bàn giao cho caller giải phóng.
+        //
+        if (volumeList[i] != matchedVolume) {
+            FltObjectDereference(volumeList[i]);
+        }
+    }
+
+    ExFreePoolWithTag(volumeList, DLP_POOL_TAG);
+
+    if (matchedVolume != NULL) {
+        *OutVolume = matchedVolume;
+        return STATUS_SUCCESS;
+    }
+
+    return STATUS_NOT_FOUND;
+}
+
+//
 // Đăng ký Volume USB từ User-Mode gửi xuống
 //
 VOID
@@ -98,13 +219,11 @@ DlpRegisterUsbVolumeName(
     ExReleaseFastMutex(&g_DlpData.VolumeListLock);
 
     // At PASSIVE_LEVEL on the command-port worker: refresh an already attached
-    // volume context immediately. Keep the list for a later instance setup.
+    // volume context immediately mà không mở volume (dùng DlpFindVolumeByName).
     if (g_DlpData.FilterHandle != NULL) {
-        UNICODE_STRING name;
         PFLT_VOLUME volume = NULL;
         PUSB_VOLUME_CONTEXT ctx = NULL;
-        RtlInitUnicodeString(&name, VolumeName);
-        if (NT_SUCCESS(FltGetVolumeFromName(g_DlpData.FilterHandle, &name, &volume))) {
+        if (NT_SUCCESS(DlpFindVolumeByName(VolumeName, &volume)) && volume != NULL) {
             if (NT_SUCCESS(FltGetVolumeContext(g_DlpData.FilterHandle, volume,
                                                (PFLT_CONTEXT *)&ctx))) {
                 // Xác minh hai lớp (Zero-Trust): Kernel tự kiểm tra lại loại thiết bị vật lý
