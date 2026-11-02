@@ -270,17 +270,6 @@ DlpPostCreate(
             isDir = FALSE;
             knownType = TRUE;
         }
-        else {
-            // Kiểm tra thêm tên file: Nếu có phần mở rộng (Extension như .txt, .md, .docx...) -> Chắc chắn là file!
-            PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
-            if (NT_SUCCESS(FltGetFileNameInformation(Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo))) {
-                if (nameInfo->Extension.Length > 0) {
-                    isDir = FALSE;
-                    knownType = TRUE;
-                }
-                FltReleaseFileNameInformation(nameInfo);
-            }
-        }
     }
 
     shouldDeny = knownType && !isDir;
@@ -329,11 +318,13 @@ DlpPostCreate(
 //
 // Lớp 2 — Chặn đọc nội dung file khi chế độ Lockdown BẬT (IRP_MJ_READ)
 //
-// Ngăn chặn hoàn toàn việc đọc dữ liệu file trên USB:
+// Ngăn chặn việc đọc dữ liệu file của người dùng/ứng dụng trên USB:
 // 1. Nếu handle đã tồn tại trước khi Lockdown bật, hoặc lọt qua lớp create.
 // 2. Chặn Fast I/O bằng cách trả về FLT_PREOP_DISALLOW_FASTIO.
-// 3. Chặn IRP Read thông thường và Paging I/O (memory-mapped file) bằng STATUS_ACCESS_DENIED.
-// 4. Bảo toàn cho phép đọc thư mục và paging file hệ thống.
+// 3. Chặn IRP Read của người dùng (Non-Paging Read) bằng STATUS_ACCESS_DENIED.
+// 4. Tuân thủ nghiêm ngặt chuẩn Microsoft WDK: TUYỆT ĐỐI KHÔNG chặn Paging I/O (IRP_PAGING_IO)
+//    để bảo toàn tính toàn vẹn của Memory Manager và Cache Manager.
+// 5. Bảo toàn cho phép đọc thư mục và paging file hệ thống.
 //
 FLT_PREOP_CALLBACK_STATUS
 DlpPreRead(
@@ -360,18 +351,20 @@ DlpPreRead(
     }
 
     //
-    // 3. Khi Lockdown BẬT: Lớp 2 - Chặn đọc nội dung file
+    // 3. Bảo vệ tính toàn vẹn của Kernel & Memory Manager (WDK P0 Rule):
+    // Tuyệt đối KHÔNG chặn paging I/O (IRP_PAGING_IO). Paging I/O phục vụ Cache Manager
+    // và Memory Manager. Việc từ chối paging read có thể gây lỗi page-in, bugcheck
+    // hoặc bất ổn định hệ thống.
     //
-    if (FltObjects->FileObject == NULL) {
+    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    // Bỏ qua nếu là thư mục (để Explorer duyệt cấu trúc thư mục bình thường)
-    if (KeGetCurrentIrql() <= APC_LEVEL) {
-        BOOLEAN isDir = FALSE;
-        if (NT_SUCCESS(FltIsDirectory(FltObjects->FileObject, FltObjects->Instance, &isDir)) && isDir) {
-            return FLT_PREOP_SUCCESS_NO_CALLBACK;
-        }
+    //
+    // 4. Khi Lockdown BẬT: Lớp 2 - Chặn đọc nội dung file của người dùng
+    //
+    if (FltObjects->FileObject == NULL) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     // Không can thiệp tập tin hoán trang hệ thống
@@ -380,15 +373,35 @@ DlpPreRead(
     }
 
     //
-    // 4. Xử lý Fast I/O:
-    // Trả về FLT_PREOP_DISALLOW_FASTIO để ép I/O Manager tạo IRP thông thường
+    // 5. Kiểm tra loại đối tượng:
+    // Tuyệt đối không can thiệp nếu là thư mục (để Explorer duyệt cấu trúc bình thường).
+    // Tại IRQL <= APC_LEVEL trên non-paging read path, việc gọi FltIsDirectory là hoàn toàn an toàn.
+    //
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+        BOOLEAN isDir = FALSE;
+        NTSTATUS status = FltIsDirectory(FltObjects->FileObject, FltObjects->Instance, &isDir);
+        if (NT_SUCCESS(status) && isDir) {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+        if (!NT_SUCCESS(status)) {
+            // Nếu không xác định được loại đối tượng một cách chắc chắn, không chặn mù để tránh lỗi Explorer
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+    } else {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    //
+    // 6. Xử lý Fast I/O:
+    // Trả về FLT_PREOP_DISALLOW_FASTIO để từ chối Fast I/O một cách an toàn và hợp lệ
+    // theo đúng giao thức WDK Cache Manager.
     //
     if (FLT_IS_FASTIO_OPERATION(Data)) {
         return FLT_PREOP_DISALLOW_FASTIO;
     }
 
     //
-    // 5. Chặn toàn bộ IRP Read trên file (bao gồm Cached, Non-cached, và Paging I/O)
+    // 7. Chặn các thao tác đọc dữ liệu file của người dùng / ứng dụng (Non-Paging User Read)
     //
     PUSB_VOLUME_CONTEXT ctx = NULL;
     if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
