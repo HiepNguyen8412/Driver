@@ -85,37 +85,62 @@ DlpFindVolumeByName(
     }
 
     //
-    // 1. Lấy số lượng volume hiện đang được Filter Manager quản lý
+    // Vòng lặp cấp phát và liệt kê volume có cơ chế retry tối đa 3 lần
+    // Phòng ngừa trường hợp USB được cắm/tháo giữa 2 lần gọi khiến số lượng volume thay đổi.
     //
-    status = FltEnumerateVolumes(g_DlpData.FilterHandle, NULL, 0, &numberVolumes);
-    if (status != STATUS_BUFFER_TOO_SMALL || numberVolumes == 0) {
-        return STATUS_NOT_FOUND;
+    for (ULONG retry = 0; retry < 3; retry++) {
+        //
+        // 1. Thăm dò số lượng volume hiện đang được Filter Manager quản lý
+        // Theo chuẩn WDK, khi VolumeList = NULL và VolumeListSize = 0, hàm có thể trả STATUS_SUCCESS
+        // hoặc STATUS_BUFFER_TOO_SMALL và điền số lượng volume vào numberVolumes.
+        //
+        status = FltEnumerateVolumes(g_DlpData.FilterHandle, NULL, 0, &numberVolumes);
+        if (!NT_SUCCESS(status) && status != STATUS_BUFFER_TOO_SMALL) {
+            return status;
+        }
+
+        if (numberVolumes == 0) {
+            return STATUS_NOT_FOUND;
+        }
+
+        // Cấp phát dư thêm phần tử để phòng ngừa volume mới mount tức thì
+        ULONG allocatedCount = numberVolumes + 4;
+        volumeList = (PFLT_VOLUME *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            allocatedCount * sizeof(PFLT_VOLUME),
+            DLP_POOL_TAG
+        );
+        if (volumeList == NULL) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        //
+        // 2. Liệt kê toàn bộ các volume
+        // FltEnumerateVolumes sẽ tăng reference count cho từng volume trong danh sách.
+        //
+        status = FltEnumerateVolumes(g_DlpData.FilterHandle, volumeList, allocatedCount, &numberVolumes);
+        if (status == STATUS_BUFFER_TOO_SMALL) {
+            // Danh sách volume tăng lên giữa chừng -> Giải phóng và thử lại với số lượng mới
+            ExFreePoolWithTag(volumeList, DLP_POOL_TAG);
+            volumeList = NULL;
+            continue;
+        }
+
+        if (!NT_SUCCESS(status)) {
+            ExFreePoolWithTag(volumeList, DLP_POOL_TAG);
+            return status;
+        }
+
+        // Liệt kê thành công, thoát vòng lặp retry
+        break;
+    }
+
+    if (volumeList == NULL || !NT_SUCCESS(status)) {
+        return NT_SUCCESS(status) ? STATUS_NOT_FOUND : status;
     }
 
     //
-    // 2. Cấp phát buffer danh sách volume
-    //
-    volumeList = (PFLT_VOLUME *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        numberVolumes * sizeof(PFLT_VOLUME),
-        DLP_POOL_TAG
-    );
-    if (volumeList == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    //
-    // 3. Liệt kê toàn bộ các volume
-    // FltEnumerateVolumes sẽ tăng reference count cho từng volume trong danh sách.
-    //
-    status = FltEnumerateVolumes(g_DlpData.FilterHandle, volumeList, numberVolumes, &numberVolumes);
-    if (!NT_SUCCESS(status)) {
-        ExFreePoolWithTag(volumeList, DLP_POOL_TAG);
-        return status;
-    }
-
-    //
-    // 4. So khớp tên Volume mà KHÔNG cần mở volume bằng file I/O
+    // 3. So khớp tên Volume mà KHÔNG cần mở volume bằng file I/O
     //
     for (ULONG i = 0; i < numberVolumes; i++) {
         if (matchedVolume == NULL) {
