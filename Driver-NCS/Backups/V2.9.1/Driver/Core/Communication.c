@@ -252,6 +252,7 @@ DlpPortMessageNotify(
                             localReply.VolumeStatus.DeniedWrites = InterlockedCompareExchange(&ctx->DeniedWrites, 0, 0);
                             localReply.VolumeStatus.PostCreateCalls = InterlockedCompareExchange(&ctx->PostCreateCalls, 0, 0);
                             localReply.VolumeStatus.DeniedOpens = InterlockedCompareExchange(&ctx->DeniedOpens, 0, 0);
+                            localReply.VolumeStatus.DeniedReads = InterlockedCompareExchange(&ctx->DeniedReads, 0, 0);
 
                             localReply.Status = STATUS_SUCCESS;
                             FltReleaseContext(ctx);

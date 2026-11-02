@@ -405,7 +405,7 @@ DlpPreRead(
     //
     PUSB_VOLUME_CONTEXT ctx = NULL;
     if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
-        InterlockedIncrement(&ctx->DeniedOpens);
+        InterlockedIncrement(&ctx->DeniedReads);
         FltReleaseContext(ctx);
     }
 

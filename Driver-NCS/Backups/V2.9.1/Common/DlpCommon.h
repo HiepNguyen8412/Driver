@@ -62,7 +62,8 @@ typedef struct _DLP_VOLUME_STATUS_INFO {
     LONG PreWriteCalls;             // Số lần DlpPreWrite đã gọi
     LONG DeniedWrites;              // Số lần thao tác ghi bị chặn (Write Protected)
     LONG PostCreateCalls;           // Số lần DlpPostCreate đã gọi trên volume
-    LONG DeniedOpens;               // Số lần mở file bị chặn trong PostCreate (Lockdown)
+    LONG DeniedOpens;               // Số lần mở file bị chặn trong PreCreate/PostCreate (Lockdown Lớp 1)
+    LONG DeniedReads;               // Số lần đọc dữ liệu bị chặn trong PreRead (Lockdown Lớp 2)
 } DLP_VOLUME_STATUS_INFO, *PDLP_VOLUME_STATUS_INFO;
 
 //

@@ -151,7 +151,8 @@ void PrintVolumeStatus(const std::string& driveInput) {
         std::cout << "PreWriteCalls   : " << reply.VolumeStatus.PreWriteCalls << "\n";
         std::cout << "DeniedWrites    : " << reply.VolumeStatus.DeniedWrites << "\n";
         std::cout << "PostCreateCalls : " << reply.VolumeStatus.PostCreateCalls << "\n";
-        std::cout << "DeniedOpens     : " << reply.VolumeStatus.DeniedOpens << "\n";
+        std::cout << "DeniedOpens     : " << reply.VolumeStatus.DeniedOpens << " (Lop 1 - Create Blocked)\n";
+        std::cout << "DeniedReads     : " << reply.VolumeStatus.DeniedReads << " (Lop 2 - Read Blocked)\n";
         std::cout << "------------------------\n\n";
     } else {
         if ((ULONG)reply.Status == 0xC0000023 /* STATUS_BUFFER_TOO_SMALL */) {

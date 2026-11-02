@@ -66,6 +66,7 @@ typedef struct _USB_VOLUME_CONTEXT {
     volatile LONG DeniedWrites;
     volatile LONG PostCreateCalls;
     volatile LONG DeniedOpens;
+    volatile LONG DeniedReads;
 
     volatile LONG ClassificationPending; // 1 = Đang có Generic Work Item phân loại, 0 = Không
     volatile LONG ClassificationRetries; // Số lần thử IOCTL thất bại (giới hạn tối đa 3 lần để tránh lặp vô hạn)
