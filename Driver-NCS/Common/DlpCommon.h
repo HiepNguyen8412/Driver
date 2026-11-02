@@ -87,4 +87,23 @@ typedef struct _DLP_COMMAND_REPLY {
     DLP_VOLUME_STATUS_INFO VolumeStatus; // Trả về thông tin chi tiết khi gọi DlpCmdQueryVolumeStatus
 } DLP_COMMAND_REPLY, *PDLP_COMMAND_REPLY;
 
+#ifndef FIELD_OFFSET
+#define FIELD_OFFSET(type, field) ((LONG)(LONG_PTR)&(((type *)0)->field))
+#endif
+
+#ifndef C_ASSERT
+#define C_ASSERT(e) typedef char __C_ASSERT__[(e)?1:-1]
+#endif
+
+//
+// Khóa chặt layout nhị phân (ABI) ngay tại thời điểm biên dịch
+// Đảm bảo tuyệt đối không bị lệch trường hoặc sai căn lề giữa Kernel và User-mode
+//
+C_ASSERT(sizeof(DLP_VOLUME_STATUS_INFO) == 168);
+C_ASSERT(sizeof(((PDLP_VOLUME_STATUS_INFO)0)->ProtectionEnabled) == 1);
+C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, ProtectionEnabled) == 136);
+C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, PolicyGeneration) == 140);
+C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, DeniedOpens) == 160);
+C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, DeniedReads) == 164);
+
 #endif // _DLP_COMMON_H_
