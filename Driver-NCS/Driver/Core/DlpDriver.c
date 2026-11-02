@@ -16,6 +16,12 @@ CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
         DlpPostCreate
     },
     {
+        IRP_MJ_READ,
+        0,
+        DlpPreRead,
+        NULL
+    },
+    {
         IRP_MJ_WRITE,
         0,
         DlpPreWrite,
