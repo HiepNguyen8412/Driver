@@ -235,7 +235,8 @@ DlpPostCreate(
     PUNICODE_STRING pName;
 
     RtlInitUnicodeString(&unknownName, L"<unknown>");
-    if (NT_SUCCESS(FltGetFileNameInformation(Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo))) {
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        NT_SUCCESS(FltGetFileNameInformation(Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo))) {
         (VOID)FltParseFileNameInformation(nameInfo);
         pName = &nameInfo->Name;
     } else {
@@ -284,24 +285,43 @@ DlpPostCreate(
     }
 
     // P0: Ghi log cảnh báo riêng khi không xác định được loại đối tượng (nhánh fail-open)
+    // Lưu ý WDK: %wZ chỉ an toàn tuyệt đối khi IRQL == PASSIVE_LEVEL
     if (!knownType) {
-        DbgPrint("[DLP-FAIL-OPEN] PostCreate unknown object type (fail-open): file='%wZ', PID=%p, dirStatus=0x%08X, queryStatus=0x%08X, Opts=0x%08X\n",
-            pName,
-            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
-            dirStatus,
-            queryStatus,
-            createOptions);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            DbgPrint("[DLP-FAIL-OPEN] PostCreate unknown object type (fail-open): file='%wZ', PID=%p, dirStatus=0x%08X, queryStatus=0x%08X, Opts=0x%08X\n",
+                pName,
+                (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+                dirStatus,
+                queryStatus,
+                createOptions);
+        } else {
+            DbgPrint("[DLP-FAIL-OPEN] PostCreate unknown object type (fail-open): IRQL=%lu, PID=%p, dirStatus=0x%08X, queryStatus=0x%08X, Opts=0x%08X\n",
+                (ULONG)KeGetCurrentIrql(),
+                (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+                dirStatus,
+                queryStatus,
+                createOptions);
+        }
     }
 
     shouldDeny = knownType && !isDir;
 
-    // Telemetry DbgPrint chi tiết để trace chính xác trong DebugView nếu cần chẩn đoán sâu
-    DbgPrint("[DLP] PostCreate: file='%wZ', dirStatus=0x%08X (isDir=%d), queryStatus=0x%08X, known=%d, Opts=0x%08X, FO_Flags=0x%08X (FO_HANDLE=%d), deny=%d\n",
-        pName,
-        dirStatus, isDir ? 1 : 0, queryStatus, knownType ? 1 : 0, createOptions,
-        FltObjects->FileObject->Flags,
-        FlagOn(FltObjects->FileObject->Flags, FO_HANDLE_CREATED) ? 1 : 0,
-        shouldDeny ? 1 : 0);
+    // Telemetry DbgPrint chi tiết để trace chính xác trong DebugView nếu cần chẩn đoán sâu (an toàn IRQL)
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        DbgPrint("[DLP] PostCreate: file='%wZ', dirStatus=0x%08X (isDir=%d), queryStatus=0x%08X, known=%d, Opts=0x%08X, FO_Flags=0x%08X (FO_HANDLE=%d), deny=%d\n",
+            pName,
+            dirStatus, isDir ? 1 : 0, queryStatus, knownType ? 1 : 0, createOptions,
+            FltObjects->FileObject->Flags,
+            FlagOn(FltObjects->FileObject->Flags, FO_HANDLE_CREATED) ? 1 : 0,
+            shouldDeny ? 1 : 0);
+    } else {
+        DbgPrint("[DLP] PostCreate: IRQL=%lu, dirStatus=0x%08X (isDir=%d), queryStatus=0x%08X, known=%d, Opts=0x%08X, FO_Flags=0x%08X (FO_HANDLE=%d), deny=%d\n",
+            (ULONG)KeGetCurrentIrql(),
+            dirStatus, isDir ? 1 : 0, queryStatus, knownType ? 1 : 0, createOptions,
+            FltObjects->FileObject->Flags,
+            FlagOn(FltObjects->FileObject->Flags, FO_HANDLE_CREATED) ? 1 : 0,
+            shouldDeny ? 1 : 0);
+    }
 
     if (!shouldDeny) {
         if (nameInfo != NULL) {
@@ -313,16 +333,26 @@ DlpPostCreate(
     // P1: Kiểm tra và log rõ ràng nếu handle đã được tạo (chuẩn Microsoft WDK)
     if (FlagOn(FltObjects->FileObject->Flags, FO_HANDLE_CREATED))
     {
-        DbgPrint("[DLP-HANDLE-CREATED] PostCreate cannot cancel (FO_HANDLE_CREATED is set): file='%wZ', PID=%p, FO_Flags=0x%08X\n",
-            pName,
-            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
-            FltObjects->FileObject->Flags);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            DbgPrint("[DLP-HANDLE-CREATED] PostCreate cannot cancel (FO_HANDLE_CREATED is set): file='%wZ', PID=%p, FO_Flags=0x%08X\n",
+                pName,
+                (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+                FltObjects->FileObject->Flags);
+        } else {
+            DbgPrint("[DLP-HANDLE-CREATED] PostCreate cannot cancel (FO_HANDLE_CREATED is set): IRQL=%lu, PID=%p, FO_Flags=0x%08X\n",
+                (ULONG)KeGetCurrentIrql(),
+                (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+                FltObjects->FileObject->Flags);
+        }
         if (nameInfo != NULL) {
             FltReleaseFileNameInformation(nameInfo);
         }
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
+    //
+    // FltCancelFileOpen trả về VOID; log ghi nhận đã kích hoạt hàm hủy mở (invoked)
+    //
     FltCancelFileOpen(
         FltObjects->Instance,
         FltObjects->FileObject
@@ -331,9 +361,15 @@ DlpPostCreate(
     Data->IoStatus.Status = STATUS_ACCESS_DENIED;
     Data->IoStatus.Information = 0;
 
-    DbgPrint("[DLP-CANCEL-OPEN] PostCreate cancel open SUCCESS: file='%wZ', PID=%p\n",
-        pName,
-        (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data));
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        DbgPrint("[DLP-CANCEL-OPEN] PostCreate cancel open invoked: file='%wZ', PID=%p\n",
+            pName,
+            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data));
+    } else {
+        DbgPrint("[DLP-CANCEL-OPEN] PostCreate cancel open invoked: IRQL=%lu, PID=%p\n",
+            (ULONG)KeGetCurrentIrql(),
+            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data));
+    }
 
     if (NT_SUCCESS(FltGetVolumeContext(
             FltObjects->Filter,
@@ -432,7 +468,7 @@ DlpPreRead(
     PUNICODE_STRING pName;
 
     RtlInitUnicodeString(&unknownName, L"<unknown>");
-    if (KeGetCurrentIrql() <= APC_LEVEL &&
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
         NT_SUCCESS(FltGetFileNameInformation(Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo))) {
         (VOID)FltParseFileNameInformation(nameInfo);
         pName = &nameInfo->Name;
@@ -474,11 +510,20 @@ DlpPreRead(
         FltReleaseContext(ctx);
     }
 
-    DbgPrint("[DLP-READ-DENY] Non-paging read blocked: file='%wZ', PID=%p, dirStatus=0x%08X, isDir=%d\n",
-        pName,
-        (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
-        dirStatus,
-        isDir ? 1 : 0);
+    // Lưu ý WDK: %wZ chỉ an toàn tuyệt đối khi IRQL == PASSIVE_LEVEL
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        DbgPrint("[DLP-READ-DENY] Non-paging read blocked: file='%wZ', PID=%p, dirStatus=0x%08X, isDir=%d\n",
+            pName,
+            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+            dirStatus,
+            isDir ? 1 : 0);
+    } else {
+        DbgPrint("[DLP-READ-DENY] Non-paging read blocked: IRQL=%lu, PID=%p, dirStatus=0x%08X, isDir=%d\n",
+            (ULONG)KeGetCurrentIrql(),
+            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+            dirStatus,
+            isDir ? 1 : 0);
+    }
 
     if (nameInfo != NULL) {
         FltReleaseFileNameInformation(nameInfo);
