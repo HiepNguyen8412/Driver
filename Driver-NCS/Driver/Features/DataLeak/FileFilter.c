@@ -230,6 +230,17 @@ DlpPostCreate(
 
     BOOLEAN knownType = FALSE;
     NTSTATUS queryStatus = STATUS_UNSUCCESSFUL;
+    PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
+    UNICODE_STRING unknownName;
+    PUNICODE_STRING pName;
+
+    RtlInitUnicodeString(&unknownName, L"<unknown>");
+    if (NT_SUCCESS(FltGetFileNameInformation(Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo))) {
+        (VOID)FltParseFileNameInformation(nameInfo);
+        pName = &nameInfo->Name;
+    } else {
+        pName = &unknownName;
+    }
 
     createOptions = Data->Iopb->Parameters.Create.Options;
 
@@ -272,23 +283,43 @@ DlpPostCreate(
         }
     }
 
+    // P0: Ghi log cảnh báo riêng khi không xác định được loại đối tượng (nhánh fail-open)
+    if (!knownType) {
+        DbgPrint("[DLP-FAIL-OPEN] PostCreate unknown object type (fail-open): file='%wZ', PID=%p, dirStatus=0x%08X, queryStatus=0x%08X, Opts=0x%08X\n",
+            pName,
+            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+            dirStatus,
+            queryStatus,
+            createOptions);
+    }
+
     shouldDeny = knownType && !isDir;
 
     // Telemetry DbgPrint chi tiết để trace chính xác trong DebugView nếu cần chẩn đoán sâu
-    DbgPrint("[DLP] PostCreate: dirStatus=0x%08X (isDir=%d), queryStatus=0x%08X, known=%d, Opts=0x%08X, FO_Flags=0x%08X (FO_HANDLE=%d), deny=%d\n",
+    DbgPrint("[DLP] PostCreate: file='%wZ', dirStatus=0x%08X (isDir=%d), queryStatus=0x%08X, known=%d, Opts=0x%08X, FO_Flags=0x%08X (FO_HANDLE=%d), deny=%d\n",
+        pName,
         dirStatus, isDir ? 1 : 0, queryStatus, knownType ? 1 : 0, createOptions,
         FltObjects->FileObject->Flags,
         FlagOn(FltObjects->FileObject->Flags, FO_HANDLE_CREATED) ? 1 : 0,
         shouldDeny ? 1 : 0);
 
     if (!shouldDeny) {
+        if (nameInfo != NULL) {
+            FltReleaseFileNameInformation(nameInfo);
+        }
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
-    // Không được cancel nếu handle đã được tạo (chuẩn Microsoft WDK)
+    // P1: Kiểm tra và log rõ ràng nếu handle đã được tạo (chuẩn Microsoft WDK)
     if (FlagOn(FltObjects->FileObject->Flags, FO_HANDLE_CREATED))
     {
-        DbgPrint("[DLP] PostCreate: cannot cancel, FO_HANDLE_CREATED is set\n");
+        DbgPrint("[DLP-HANDLE-CREATED] PostCreate cannot cancel (FO_HANDLE_CREATED is set): file='%wZ', PID=%p, FO_Flags=0x%08X\n",
+            pName,
+            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+            FltObjects->FileObject->Flags);
+        if (nameInfo != NULL) {
+            FltReleaseFileNameInformation(nameInfo);
+        }
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
@@ -299,6 +330,10 @@ DlpPostCreate(
 
     Data->IoStatus.Status = STATUS_ACCESS_DENIED;
     Data->IoStatus.Information = 0;
+
+    DbgPrint("[DLP-CANCEL-OPEN] PostCreate cancel open SUCCESS: file='%wZ', PID=%p\n",
+        pName,
+        (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data));
 
     if (NT_SUCCESS(FltGetVolumeContext(
             FltObjects->Filter,
@@ -312,6 +347,10 @@ DlpPostCreate(
 
     DlpNotifyDeniedBestEffort(Data);
 
+    if (nameInfo != NULL) {
+        FltReleaseFileNameInformation(nameInfo);
+    }
+
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
@@ -320,8 +359,9 @@ DlpPostCreate(
 //
 // Ngăn chặn việc đọc dữ liệu file của người dùng/ứng dụng trên USB:
 // 1. Nếu handle đã tồn tại trước khi Lockdown bật, hoặc lọt qua lớp create.
-// 2. Chặn Fast I/O bằng cách trả về FLT_PREOP_DISALLOW_FASTIO.
-// 3. Chặn IRP Read của người dùng (Non-Paging Read) bằng STATUS_ACCESS_DENIED.
+// 2. Chặn Fast I/O ngay từ đầu bằng cách trả về FLT_PREOP_DISALLOW_FASTIO.
+// 3. Fail-closed: Chặn IRP Read của người dùng (Non-Paging Read) bằng STATUS_ACCESS_DENIED
+//    trừ khi đối tượng được xác nhận chính xác là Thư mục.
 // 4. Tuân thủ nghiêm ngặt chuẩn Microsoft WDK: TUYỆT ĐỐI KHÔNG chặn Paging I/O (IRP_PAGING_IO)
 //    để bảo toàn tính toàn vẹn của Memory Manager và Cache Manager.
 // 5. Bảo toàn cho phép đọc thư mục và paging file hệ thống.
@@ -373,40 +413,75 @@ DlpPreRead(
     }
 
     //
-    // 5. Kiểm tra loại đối tượng:
-    // Tuyệt đối không can thiệp nếu là thư mục (để Explorer duyệt cấu trúc bình thường).
-    // Tại IRQL <= APC_LEVEL trên non-paging read path, việc gọi FltIsDirectory là hoàn toàn an toàn.
-    //
-    if (KeGetCurrentIrql() <= APC_LEVEL) {
-        BOOLEAN isDir = FALSE;
-        NTSTATUS status = FltIsDirectory(FltObjects->FileObject, FltObjects->Instance, &isDir);
-        if (NT_SUCCESS(status) && isDir) {
-            return FLT_PREOP_SUCCESS_NO_CALLBACK;
-        }
-        if (!NT_SUCCESS(status)) {
-            // Nếu không xác định được loại đối tượng một cách chắc chắn, không chặn mù để tránh lỗi Explorer
-            return FLT_PREOP_SUCCESS_NO_CALLBACK;
-        }
-    } else {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    //
-    // 6. Xử lý Fast I/O:
+    // 5. P1: Xử lý Fast I/O ĐẨY LÊN ĐẦU (trước mọi truy vấn loại đối tượng và IRQL):
     // Trả về FLT_PREOP_DISALLOW_FASTIO để từ chối Fast I/O một cách an toàn và hợp lệ
-    // theo đúng giao thức WDK Cache Manager.
+    // theo đúng giao thức WDK Cache Manager, buộc I/O Manager fallback về đường IRP chuẩn.
+    // Việc này ngăn ngừa hoàn toàn nguy cơ Fast I/O bị lọt do lỗi truy vấn loại đối tượng.
     //
     if (FLT_IS_FASTIO_OPERATION(Data)) {
+        DbgPrint("[DLP-READ-FASTIO] Disallowing Fast I/O on USB read, PID=%p\n",
+            (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data));
         return FLT_PREOP_DISALLOW_FASTIO;
     }
 
     //
-    // 7. Chặn các thao tác đọc dữ liệu file của người dùng / ứng dụng (Non-Paging User Read)
+    // 6. Truy xuất tên file an toàn để log chẩn đoán
+    //
+    PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
+    UNICODE_STRING unknownName;
+    PUNICODE_STRING pName;
+
+    RtlInitUnicodeString(&unknownName, L"<unknown>");
+    if (KeGetCurrentIrql() <= APC_LEVEL &&
+        NT_SUCCESS(FltGetFileNameInformation(Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo))) {
+        (VOID)FltParseFileNameInformation(nameInfo);
+        pName = &nameInfo->Name;
+    } else {
+        pName = &unknownName;
+    }
+
+    //
+    // 7. Kiểm tra loại đối tượng:
+    // Tuyệt đối không can thiệp nếu là thư mục (để Explorer duyệt cấu trúc bình thường).
+    // Tại IRQL <= APC_LEVEL trên non-paging IRP read path, gọi FltIsDirectory là an toàn.
+    //
+    BOOLEAN isDir = FALSE;
+    NTSTATUS dirStatus = STATUS_UNSUCCESSFUL;
+
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+        dirStatus = FltIsDirectory(FltObjects->FileObject, FltObjects->Instance, &isDir);
+    } else {
+        DbgPrint("[DLP-READ-IRQL] DlpPreRead at IRQL > APC_LEVEL (IRQL=%d), PID=%p\n",
+            KeGetCurrentIrql(), (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data));
+    }
+
+    if (NT_SUCCESS(dirStatus) && isDir) {
+        // Đối tượng được xác nhận chắc chắn là thư mục -> Cho phép đọc cấu trúc thư mục
+        if (nameInfo != NULL) {
+            FltReleaseFileNameInformation(nameInfo);
+        }
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    //
+    // 8. P1: Chặn các thao tác đọc dữ liệu file của người dùng / ứng dụng (Fail-closed Non-Paging User Read):
+    // Trong chế độ Lockdown, nếu đối tượng không được xác nhận là thư mục (là file hoặc FltIsDirectory thất bại),
+    // chặn triệt để bằng STATUS_ACCESS_DENIED để ngăn rò rỉ dữ liệu.
     //
     PUSB_VOLUME_CONTEXT ctx = NULL;
     if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
         InterlockedIncrement(&ctx->DeniedReads);
         FltReleaseContext(ctx);
+    }
+
+    DbgPrint("[DLP-READ-DENY] Non-paging read blocked: file='%wZ', PID=%p, dirStatus=0x%08X, isDir=%d\n",
+        pName,
+        (PVOID)(ULONG_PTR)FltGetRequestorProcessId(Data),
+        dirStatus,
+        isDir ? 1 : 0);
+
+    if (nameInfo != NULL) {
+        FltReleaseFileNameInformation(nameInfo);
     }
 
     Data->IoStatus.Status = STATUS_ACCESS_DENIED;
