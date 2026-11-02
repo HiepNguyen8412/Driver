@@ -1,0 +1,420 @@
+#include "DlpDriver.h"
+
+// USB DLP - conservative read-only enforcement (review/test in a VM).
+// In read-only mode: only FILE_OPEN without any modifying access is accepted.
+// This intentionally sacrifices compatibility with apps that insist on writable
+// handles to guarantee that their writable mappings are not granted.
+
+static BOOLEAN
+DlpPolicyApplies(
+    _In_ PCFLT_RELATED_OBJECTS FltObjects
+)
+{
+    PUSB_VOLUME_CONTEXT ctx = NULL;
+
+    NTSTATUS status = FltGetVolumeContext(
+        FltObjects->Filter,
+        FltObjects->Volume,
+        (PFLT_CONTEXT*)&ctx
+    );
+
+    if (!NT_SUCCESS(status) || ctx == NULL) {
+        return FALSE;
+    }
+
+    LONG64 state = InterlockedCompareExchange64(
+        &ctx->CombinedPolicyState,
+        0,
+        0
+    );
+
+    DLP_VOLUME_TYPE type = DLP_EXTRACT_TYPE(state);
+    BOOLEAN enabled = (((ULONG)state & DLP_VOL_PROT_ENABLED) != 0);
+    BOOLEAN protect = (type == DlpVolumeUsb) && enabled;
+
+    FltReleaseContext(ctx);
+    return protect;
+}
+
+static FLT_PREOP_CALLBACK_STATUS
+DlpDeny(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects
+)
+{
+    PUSB_VOLUME_CONTEXT ctx = NULL;
+    if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+        InterlockedIncrement(&ctx->DeniedWrites);
+        FltReleaseContext(ctx);
+    }
+
+    Data->IoStatus.Status = STATUS_MEDIA_WRITE_PROTECTED;
+    Data->IoStatus.Information = 0;
+    return FLT_PREOP_COMPLETE;
+}
+
+static VOID
+DlpNotifyDeniedBestEffort(_In_ PFLT_CALLBACK_DATA Data)
+{
+    PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
+    HANDLE pid;
+
+    // Prototype only: the existing notification sender is synchronous (500 ms).
+    // Never execute it on a paging path or at raised IRQL.
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        (Data->Iopb->IrpFlags & IRP_PAGING_IO) != 0) {
+        return;
+    }
+
+    pid = (HANDLE)(ULONG_PTR)FltGetRequestorProcessId(Data);
+    if (NT_SUCCESS(FltGetFileNameInformation(
+        Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo))) {
+        DlpSendNotificationToUserMode(DlpNotifyFileBlocked, pid,
+                                      &nameInfo->Name, STATUS_MEDIA_WRITE_PROTECTED);
+        FltReleaseFileNameInformation(nameInfo);
+    } else {
+        DlpSendNotificationToUserMode(DlpNotifyFileBlocked, pid,
+                                      NULL, STATUS_MEDIA_WRITE_PROTECTED);
+    }
+}
+
+static BOOLEAN
+DlpRequestsWriteAccess(_In_ ACCESS_MASK DesiredAccess)
+{
+    const ACCESS_MASK writeMask =
+        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+        FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE |
+        WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL |
+        MAXIMUM_ALLOWED;
+
+    return (DesiredAccess & writeMask) != 0;
+}
+
+FLT_PREOP_CALLBACK_STATUS
+DlpPreCreate(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    ULONG options, disposition;
+    ACCESS_MASK desiredAccess;
+    PIO_SECURITY_CONTEXT securityContext;
+    BOOLEAN blockFileOpen;
+
+    *CompletionContext = NULL;
+
+    //
+    // Xử lý phân loại Volume nếu Volume còn ở trạng thái DlpVolumeUnknown:
+    // 1. Phân loại tức thì Non-blocking (0ms, không IRP, không chờ I/O) qua Stack Inspection nếu có driver USBSTOR/UASPStor.
+    // 2. Nếu chưa thể xác định trong 0ms, đưa toàn bộ việc truy vấn storage ra system worker thread ngoài đường I/O.
+    // TUYỆT ĐỐI không gọi storage IOCTL đồng bộ chờ lâu trong PreCreate để tránh reentrancy và làm treo (stall) ứng dụng.
+    //
+    {
+        PUSB_VOLUME_CONTEXT volCtx = NULL;
+        if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&volCtx)) && volCtx != NULL) {
+            LONG64 state = InterlockedCompareExchange64(&volCtx->CombinedPolicyState, 0, 0);
+            if (DLP_EXTRACT_TYPE(state) == DlpVolumeUnknown) {
+                DLP_VOLUME_TYPE fastType = DlpClassifyVolumeNonBlocking(FltObjects->Volume);
+                if (fastType != DlpVolumeUnknown) {
+                    BOOLEAN masterEnabled = (InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0) != 0);
+                    LONG currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
+
+                    KeWaitForSingleObject(&g_DlpData.PolicyMutex, Executive, KernelMode, FALSE, NULL);
+                    currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
+                    masterEnabled = (InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0) != 0);
+                    DlpCommitClassifiedTypeLocked(volCtx, fastType, currentGen, masterEnabled);
+                    KeReleaseMutex(&g_DlpData.PolicyMutex, FALSE);
+                } else {
+                    // Chuyển toàn bộ việc truy vấn storage ra worker bất đồng bộ ngoài đường I/O
+                    DlpQueueClassificationWorkerIfUnknown(FltObjects, volCtx);
+                }
+            }
+            FltReleaseContext(volCtx);
+        }
+    }
+
+    if (!DlpPolicyApplies(FltObjects)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // Ghi nhận telemetry counter cuộc gọi Create trên volume USB được bảo vệ
+    {
+        PUSB_VOLUME_CONTEXT ctx = NULL;
+        if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+            InterlockedIncrement(&ctx->PreCreateCalls);
+            FltReleaseContext(ctx);
+        }
+    }
+
+    options = Data->Iopb->Parameters.Create.Options;
+    disposition = (options >> 24) & 0xFF;
+    securityContext = Data->Iopb->Parameters.Create.SecurityContext;
+    desiredAccess = securityContext ? securityContext->DesiredAccess : MAXIMUM_ALLOWED;
+
+    // Only FILE_OPEN guarantees this create won't create/truncate/supersede.
+    // FILE_OPEN_IF is intentionally denied even when the file already exists.
+    if (disposition != FILE_OPEN || (options & FILE_DELETE_ON_CLOSE) != 0 ||
+        DlpRequestsWriteAccess(desiredAccess)) {
+        DlpNotifyDeniedBestEffort(Data);
+        return DlpDeny(Data, FltObjects);
+    }
+
+    blockFileOpen = (InterlockedCompareExchange(&g_DlpData.BlockFileOpen, 0, 0) != 0);
+    if (!blockFileOpen) {
+        // Read-only: read-only opens also work for files and directories.
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // Optional legacy lockdown mode: don't block directory browsing.
+    if ((options & FILE_DIRECTORY_FILE) != 0) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if ((options & FILE_NON_DIRECTORY_FILE) != 0) {
+        DlpNotifyDeniedBestEffort(Data);
+        PUSB_VOLUME_CONTEXT ctx = NULL;
+        if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+            InterlockedIncrement(&ctx->DeniedWrites);
+            FltReleaseContext(ctx);
+        }
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
+    }
+
+    // Unspecified object type: determine in PostCreate, never delete/rollback.
+    // Với IRP_MJ_CREATE, Filter Manager bảo đảm PostCreate luôn chạy ở PASSIVE_LEVEL,
+    // do đó dùng FLT_PREOP_SUCCESS_WITH_CALLBACK theo chuẩn Microsoft Learn để tối ưu hiệu năng.
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
+FLT_POSTOP_CALLBACK_STATUS
+DlpPostCreate(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags
+)
+{
+    BOOLEAN isDir = FALSE;
+    BOOLEAN shouldDeny = FALSE;
+    NTSTATUS dirStatus;
+    ULONG createOptions;
+    PUSB_VOLUME_CONTEXT ctx = NULL;
+
+    UNREFERENCED_PARAMETER(CompletionContext);
+
+    // Teardown: chỉ cleanup, không xử lý policy.
+    if (FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING)) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if (!NT_SUCCESS(Data->IoStatus.Status) ||
+        Data->IoStatus.Status == STATUS_REPARSE ||
+        FltObjects->FileObject == NULL)
+    {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if (InterlockedCompareExchange(&g_DlpData.BlockFileOpen, 0, 0) == 0 ||
+        !DlpPolicyApplies(FltObjects))
+    {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    // Telemetry: ghi nhận số lần PostCreate được gọi trên USB volume đang được bảo vệ
+    if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT*)&ctx)) && ctx != NULL) {
+        InterlockedIncrement(&ctx->PostCreateCalls);
+        FltReleaseContext(ctx);
+        ctx = NULL;
+    }
+
+    BOOLEAN knownType = FALSE;
+    NTSTATUS queryStatus = STATUS_UNSUCCESSFUL;
+
+    createOptions = Data->Iopb->Parameters.Create.Options;
+
+    dirStatus = FltIsDirectory(
+        FltObjects->FileObject,
+        FltObjects->Instance,
+        &isDir
+    );
+
+    if (NT_SUCCESS(dirStatus)) {
+        knownType = TRUE;
+    }
+    else if (IoGetTopLevelIrp() == NULL && !KeAreAllApcsDisabled()) {
+        FILE_STANDARD_INFORMATION stdInfo = { 0 };
+
+        queryStatus = FltQueryInformationFile(
+            FltObjects->Instance,
+            FltObjects->FileObject,
+            &stdInfo,
+            sizeof(stdInfo),
+            FileStandardInformation,
+            NULL
+        );
+
+        if (NT_SUCCESS(queryStatus)) {
+            isDir = (stdInfo.Directory != FALSE);
+            knownType = TRUE;
+        }
+    }
+
+    // Dùng flags rõ ràng khi hai API chưa xác minh được (an toàn cho thư mục)
+    if (!knownType) {
+        if (FlagOn(createOptions, FILE_DIRECTORY_FILE)) {
+            isDir = TRUE;
+            knownType = TRUE;
+        }
+        else if (FlagOn(createOptions, FILE_NON_DIRECTORY_FILE)) {
+            isDir = FALSE;
+            knownType = TRUE;
+        }
+    }
+
+    shouldDeny = knownType && !isDir;
+
+    // Telemetry DbgPrint chi tiết để trace chính xác trong DebugView nếu cần chẩn đoán sâu
+    DbgPrint("[DLP] PostCreate: dirStatus=0x%08X (isDir=%d), queryStatus=0x%08X, known=%d, Opts=0x%08X, FO_Flags=0x%08X (FO_HANDLE=%d), deny=%d\n",
+        dirStatus, isDir ? 1 : 0, queryStatus, knownType ? 1 : 0, createOptions,
+        FltObjects->FileObject->Flags,
+        FlagOn(FltObjects->FileObject->Flags, FO_HANDLE_CREATED) ? 1 : 0,
+        shouldDeny ? 1 : 0);
+
+    if (!shouldDeny) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    // Không được cancel nếu handle đã được tạo (chuẩn Microsoft WDK)
+    if (FlagOn(FltObjects->FileObject->Flags, FO_HANDLE_CREATED))
+    {
+        DbgPrint("[DLP] PostCreate: cannot cancel, FO_HANDLE_CREATED is set\n");
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    FltCancelFileOpen(
+        FltObjects->Instance,
+        FltObjects->FileObject
+    );
+
+    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+    Data->IoStatus.Information = 0;
+
+    if (NT_SUCCESS(FltGetVolumeContext(
+            FltObjects->Filter,
+            FltObjects->Volume,
+            (PFLT_CONTEXT*)&ctx)) &&
+        ctx != NULL)
+    {
+        InterlockedIncrement(&ctx->DeniedOpens);
+        FltReleaseContext(ctx);
+    }
+
+    DlpNotifyDeniedBestEffort(Data);
+
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+FLT_PREOP_CALLBACK_STATUS
+DlpPreSetInformation(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    *CompletionContext = NULL;
+    if (!DlpPolicyApplies(FltObjects)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // Current file-pointer position does not modify persistent file contents.
+    if (Data->Iopb->Parameters.SetFileInformation.FileInformationClass ==
+        FilePositionInformation) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // Conservative default: deny all other file information changes,
+    // including basic attributes, rename, link, delete, EOF and allocation.
+    if (FLT_IS_FASTIO_OPERATION(Data)) {
+        return FLT_PREOP_DISALLOW_FASTIO;
+    }
+    DlpNotifyDeniedBestEffort(Data);
+    return DlpDeny(Data, FltObjects);
+}
+
+FLT_PREOP_CALLBACK_STATUS
+DlpPreWrite(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    *CompletionContext = NULL;
+    if (!DlpPolicyApplies(FltObjects)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // Ghi nhận telemetry counter cuộc gọi Write trên volume USB được bảo vệ
+    {
+        PUSB_VOLUME_CONTEXT ctx = NULL;
+        if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+            InterlockedIncrement(&ctx->PreWriteCalls);
+            FltReleaseContext(ctx);
+        }
+    }
+
+    if (FLT_IS_FASTIO_OPERATION(Data)) {
+        return FLT_PREOP_DISALLOW_FASTIO;
+    }
+    DlpNotifyDeniedBestEffort(Data);
+    return DlpDeny(Data, FltObjects); // Includes cached/noncached/paging writes.
+}
+
+FLT_PREOP_CALLBACK_STATUS
+DlpPreMetadataMutation(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    *CompletionContext = NULL;
+    if (!DlpPolicyApplies(FltObjects)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (FLT_IS_FASTIO_OPERATION(Data)) {
+        return FLT_PREOP_DISALLOW_FASTIO;
+    }
+    DlpNotifyDeniedBestEffort(Data);
+    return DlpDeny(Data, FltObjects);
+}
+
+FLT_PREOP_CALLBACK_STATUS
+DlpPreFileSystemControl(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    ULONG fsctl;
+    *CompletionContext = NULL;
+
+    if (!DlpPolicyApplies(FltObjects)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (Data->Iopb->MinorFunction != IRP_MN_USER_FS_REQUEST &&
+        Data->Iopb->MinorFunction != IRP_MN_KERNEL_CALL) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    fsctl = Data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
+    switch (fsctl) {
+    case FSCTL_SET_ZERO_DATA:
+    case FSCTL_SET_SPARSE:
+    case FSCTL_SET_COMPRESSION:
+    case FSCTL_SET_REPARSE_POINT:
+    case FSCTL_DELETE_REPARSE_POINT:
+    case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
+    case FSCTL_OFFLOAD_WRITE:
+        DlpNotifyDeniedBestEffort(Data);
+        return DlpDeny(Data, FltObjects);
+    default:
+        // Not a comprehensive FSCTL whitelist! Extend for your Windows/FS matrix.
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+}

@@ -1,0 +1,298 @@
+#include <windows.h>
+#include <fltUser.h>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <ctime>
+#include "DlpCommon.h"
+
+#pragma comment(lib, "fltlib.lib")
+
+//
+// Cấu trúc gói tin nhận từ Minifilter thông qua FilterGetMessage
+//
+typedef struct _DLP_MESSAGE_BUFFER {
+    FILTER_MESSAGE_HEADER Header;
+    DLP_NOTIFICATION_MSG Notification;
+} DLP_MESSAGE_BUFFER, *PDLP_MESSAGE_BUFFER;
+
+HANDLE g_hPort = INVALID_HANDLE_VALUE;
+BOOL g_bRunning = TRUE;
+
+static std::string WideToUtf8(const WCHAR* text) {
+    if (text == NULL || text[0] == L'\0') return std::string();
+    int length = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+    if (length <= 1) return std::string();
+    std::string result((size_t)length, '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, text, -1, &result[0], length, NULL, NULL) == 0) {
+        return std::string();
+    }
+    result.resize((size_t)length - 1);
+    return result;
+}
+
+//
+// Luồng nền liên tục lắng nghe cảnh báo từ Minifilter Driver
+//
+DWORD WINAPI NotificationListenerThread(LPVOID lpParam) {
+    UNREFERENCED_PARAMETER(lpParam);
+
+    DLP_MESSAGE_BUFFER msgBuffer;
+    HRESULT hr;
+
+    std::cout << "[CLI] Luong lang nghe canh bao tu Kernel da khoi dong.\n";
+
+    while (g_bRunning) {
+        RtlZeroMemory(&msgBuffer, sizeof(DLP_MESSAGE_BUFFER));
+
+        hr = FilterGetMessage(
+            g_hPort,
+            &msgBuffer.Header,
+            sizeof(DLP_MESSAGE_BUFFER),
+            NULL
+        );
+
+        if (hr == S_OK) {
+            PDLP_NOTIFICATION_MSG notify = &msgBuffer.Notification;
+
+            switch (notify->Type) {
+                
+                case DlpNotifyFileBlocked: {
+                    const char* statusName = "STATUS_MEDIA_WRITE_PROTECTED (0xC00000A2)";
+                    const char* actionName = "Chan tao/sua/ghi/doi ten/xoa file USB";
+                    std::cout << "\n================ [CANH BAO DLP - CHẶN TRUY CẬP USB] ================\n"
+                              << "-> Tien trinh:       " << (notify->ProcessImageName[0] ? WideToUtf8(notify->ProcessImageName) : "Unknown")
+                              << " (PID: " << notify->ProcessId << ")\n"
+                              << "-> File muc tieu:    " << (notify->TargetFilePath[0] ? WideToUtf8(notify->TargetFilePath) : "(Unknown)") << "\n"
+                              << "-> Trang thai:       CHAN THANH CONG (" << statusName << ")\n"
+                              << "-> Hanh vi:          " << actionName << "\n"
+                              << "=================================================================================\n\n";
+
+                    FILE* fp = NULL;
+                    if (_wfopen_s(&fp, L"DlpEvents.log", L"a+, ccs=UTF-8") == 0 && fp != NULL) {
+                        time_t rawtime;
+                        time(&rawtime);
+                        struct tm timeinfo;
+                        localtime_s(&timeinfo, &rawtime);
+                        WCHAR timeBuf[64];
+                        wcsftime(timeBuf, 64, L"%Y-%m-%d %H:%M:%S", &timeinfo);
+                        fwprintf(fp, L"[%s] [BLOCKED] Tien trinh: %s (PID: %u) | File: %s | Hanh vi: %hs | Trang thai: %hs\n",
+                            timeBuf,
+                            (notify->ProcessImageName[0] ? notify->ProcessImageName : L"Unknown"),
+                            notify->ProcessId,
+                            (notify->TargetFilePath[0] ? notify->TargetFilePath : L"Unknown"),
+                            actionName,
+                            statusName);
+                        fclose(fp);
+                    }
+                    break;
+                }
+
+                case DlpNotifyRollbackFailed:
+                    std::cout << "\n[!] CANH BAO DO: Rollback that bai tren file: "
+                              << WideToUtf8(notify->TargetFilePath) << " (PID: " << notify->ProcessId << ")\n\n";
+                    break;
+
+                case DlpNotifyVolumeLockedReadOnly:
+                    std::cout << "\n[!!!] KHOA KHAN CAP: USB Volume da bi khoa cung thanh READ-ONLY de chong ro ri du lieu!\n\n";
+                    break;
+
+                default:
+                    std::cout << "[CLI] Nhan thong diep khong ro tu Driver. Type = " << notify->Type << "\n";
+                    break;
+            }
+        } else if (hr == HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)) {
+            break; // Port da dong
+        } else {
+            Sleep(500);
+        }
+    }
+
+    return 0;
+}
+
+void PrintVolumeStatus(const std::string& driveInput) {
+    if (driveInput.empty()) return;
+    WCHAR driveLetter[4] = { (WCHAR)toupper(driveInput[0]), L':', L'\0' };
+    WCHAR ntDevName[128] = { 0 };
+    if (QueryDosDeviceW(driveLetter, ntDevName, 128) == 0) {
+        std::cout << "[-] Khong tim thay thiet bi cho o dia: " << driveInput << "\n";
+        return;
+    }
+
+    DLP_COMMAND_MSG cmd = { 0 };
+    cmd.Command = DlpCmdQueryVolumeStatus;
+    wcsncpy_s(cmd.VolumeDeviceName, ntDevName, 64);
+
+    DLP_COMMAND_REPLY reply = { 0 };
+    DWORD bytesReturned = 0;
+
+    HRESULT hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply), &bytesReturned);
+    if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+        const char* busTypeName = "Unknown";
+        if (reply.VolumeStatus.BusType == 7) busTypeName = "USB";
+        else if (reply.VolumeStatus.BusType == 11) busTypeName = "SATA";
+        else if (reply.VolumeStatus.BusType == 17) busTypeName = "NVMe";
+        else if (reply.VolumeStatus.BusType == 8) busTypeName = "RAID";
+        else if (reply.VolumeStatus.BusType == 14) busTypeName = "Virtual";
+
+        const char* kernelTypeStr = "Unknown (Unverified)";
+        if (reply.VolumeStatus.KernelVolumeType == 1) kernelTypeStr = "Internal";
+        else if (reply.VolumeStatus.KernelVolumeType == 2) kernelTypeStr = "Usb";
+
+        std::cout << "\nDriver-NCS Volume Status\n";
+        std::cout << "------------------------\n";
+        std::wcout << L"Volume          : " << driveLetter << L" (" << ntDevName << L")\n";
+        std::cout << "BusType         : " << busTypeName << " (Code: " << reply.VolumeStatus.BusType << ")\n";
+        std::cout << "KernelVolumeType: " << kernelTypeStr << "\n";
+        std::cout << "Protection      : " << (reply.VolumeStatus.ProtectionEnabled ? "ON" : "OFF") << "\n";
+        std::cout << "PolicyGeneration: " << reply.VolumeStatus.PolicyGeneration << "\n";
+        std::cout << "PreCreateCalls  : " << reply.VolumeStatus.PreCreateCalls << "\n";
+        std::cout << "PreWriteCalls   : " << reply.VolumeStatus.PreWriteCalls << "\n";
+        std::cout << "DeniedWrites    : " << reply.VolumeStatus.DeniedWrites << "\n";
+        std::cout << "------------------------\n\n";
+    } else {
+        std::cout << "[-] Truy van trang thai volume that bai. NTSTATUS: 0x" << std::hex << reply.Status 
+                  << " (HRESULT: 0x" << hr << ")\n";
+    }
+}
+
+int main(int argc, char* argv[]) {
+    SetConsoleOutputCP(CP_UTF8);
+    std::cout << "=======================================================\n";
+    std::cout << "       DLP USB PROTECTION - CLI CONTROLLER & TEST      \n";
+    std::cout << "=======================================================\n\n";
+
+    std::cout << "[CLI] Dang ket noi toi Minifilter Port: " << "\\DlpFilterPort" << "...\n";
+
+    HRESULT hr = FilterConnectCommunicationPort(
+        DLP_PORT_NAME,
+        0,
+        NULL,
+        0,
+        NULL,
+        &g_hPort
+    );
+
+    if (FAILED(hr)) {
+        std::cerr << "[-] Khong the ket noi toi Driver! Error code: 0x" << std::hex << hr << "\n";
+        std::cerr << "    Hay dam bao ban da cai dat va start driver: 'fltmc load DlpMinifilter'\n";
+        std::cerr << "    (Chay Command Prompt duoi quyen Administrator)\n";
+        if (argc <= 1) {
+            system("pause");
+        }
+        return 1;
+    }
+
+    std::cout << "[+] Ket noi toi Minifilter Driver thanh cong!\n\n";
+
+    // Ho tro chay lenh truc tiep tu command-line: DlpCli.exe querystatus E:
+    if (argc >= 2) {
+        if (_stricmp(argv[1], "querystatus") == 0 || _stricmp(argv[1], "status") == 0) {
+            std::string targetDrive = (argc >= 3) ? argv[2] : "E:";
+            PrintVolumeStatus(targetDrive);
+            CloseHandle(g_hPort);
+            return 0;
+        }
+    }
+
+    HANDLE hThread = CreateThread(NULL, 0, NotificationListenerThread, NULL, 0, NULL);
+
+    int choice = 0;
+    while (g_bRunning) {
+        std::cout << "\n================= MENU DIEU KHIEN DLP USB =================\n";
+        std::cout << "1. Bat bao ve: KHOA MO FILE (Lockdown - Chan mo file 0xC0000022)\n";
+        std::cout << "2. Bat bao ve: CHE DO CHI DOC (Read-Only - Cho mo file xem, chan sua 0xC00000A2)\n";
+        std::cout << "3. Tat bao ve DLP\n";
+        std::cout << "4. Dang ky o dia USB thu cong (QueryDosDevice)\n";
+        std::cout << "5. Truy van trang thai Volume trong Kernel (DlpCmdQueryVolumeStatus)\n";
+        std::cout << "6. Thoat\n";
+        std::cout << "Lua chon cua ban: ";
+        if (!(std::cin >> choice)) {
+            std::cin.clear();
+            std::cin.ignore(1000, '\n');
+            continue;
+        }
+
+        if (choice == 1 || choice == 2) {
+            DLP_COMMAND_MSG cmd = { 0 };
+            cmd.Command = DlpCmdSetPolicy;
+            cmd.EnableDlpBlocking = TRUE;
+            cmd.BlockFileOpen = (choice == 1) ? TRUE : FALSE;
+
+            DLP_COMMAND_REPLY reply = { 0 };
+            DWORD bytesReturned = 0;
+
+            hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply), &bytesReturned);
+            if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+                if (choice == 1) {
+                    std::cout << "[+] Da BAT bao ve: KHOA MO FILE HOAN TOAN (Lockdown)!\n";
+                } else {
+                    std::cout << "[+] Da BAT bao ve: CHE DO CHI DOC (Read-Only)!\n";
+                }
+            } else {
+                std::cout << "[-] Gui chinh sach that bai. Error: 0x" << std::hex << hr << "\n";
+            }
+        } else if (choice == 3) {
+            DLP_COMMAND_MSG cmd = { 0 };
+            cmd.Command = DlpCmdSetPolicy;
+            cmd.EnableDlpBlocking = FALSE;
+            cmd.BlockFileOpen = FALSE;
+
+            DLP_COMMAND_REPLY reply = { 0 };
+            DWORD bytesReturned = 0;
+
+            hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply), &bytesReturned);
+            if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+                std::cout << "[+] Da TAT bao ve DLP!\n";
+            } else {
+                std::cout << "[-] Gui chinh sach that bai. Error: 0x" << std::hex << hr << "\n";
+            }
+        } else if (choice == 4) {
+            std::string drive;
+            std::cout << "Nhap chu cai o dia USB (vi du E:): ";
+            std::cin >> drive;
+            if (drive.length() >= 1) {
+                WCHAR ntDevName[128] = { 0 };
+                WCHAR driveLetter[4] = { (WCHAR)toupper(drive[0]), L':', L'\0' };
+                if (QueryDosDeviceW(driveLetter, ntDevName, 128) > 0) {
+                    DLP_COMMAND_MSG cmd = { 0 };
+                    cmd.Command = DlpCmdRegisterUsbVolume;
+                    wcsncpy_s(cmd.VolumeDeviceName, ntDevName, 64);
+
+                    DLP_COMMAND_REPLY reply = { 0 };
+                    DWORD bytesReturned = 0;
+
+                    hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply), &bytesReturned);
+                    if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+                        std::wcout << L"[+] Da dang ky thanh cong volume: " << ntDevName << L"\n";
+                    } else {
+                        std::cout << "[-] Dang ky that bai. Error: 0x" << std::hex << hr << "\n";
+                    }
+                } else {
+                    std::cout << "[-] Khong tim thay thiet bi cho o dia da nhap.\n";
+                }
+            }
+        } else if (choice == 5) {
+            std::string drive;
+            std::cout << "Nhap chu cai o dia can kiem tra trang thai (vi du E:): ";
+            std::cin >> drive;
+            PrintVolumeStatus(drive);
+        } else if (choice == 6) {
+            g_bRunning = FALSE;
+            break;
+        }
+    }
+
+    if (g_hPort != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hPort);
+    }
+
+    if (hThread != NULL) {
+        WaitForSingleObject(hThread, 1000);
+        CloseHandle(hThread);
+    }
+
+    std::cout << "[CLI] Ket thuc chuong trinh.\n";
+    return 0;
+}

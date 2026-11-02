@@ -1,0 +1,87 @@
+#pragma once
+
+#ifndef _DLP_COMMON_H_
+#define _DLP_COMMON_H_
+
+//
+// Tên Communication Port để giao tiếp Kernel-User
+//
+#define DLP_PORT_NAME                   L"\\DlpFilterPort"
+
+//
+// Altitude của Minifilter trong nhóm Content Screener / Activity Monitor
+//
+#define DLP_MINIFILTER_ALTITUDE         L"370050"
+
+//
+// Giới hạn thất bại Rollback trước khi tự động khóa toàn bộ Volume thành READ-ONLY
+//
+#define DLP_MAX_ROLLBACK_FAILURES       2
+
+//
+// Định nghĩa các loại thông điệp từ Driver gửi lên User-Mode
+//
+typedef enum _DLP_NOTIFICATION_TYPE {
+    DlpNotifyFileBlocked = 1,       // Phát hiện và chặn tạo/ghi file mới thành công
+    DlpNotifyRollbackFailed,        // Rollback thất bại (Nguy cơ rò rỉ dữ liệu)
+    DlpNotifyVolumeLockedReadOnly,  // Volume bị khóa thành Read-Only do đạt ngưỡng lỗi
+    DlpNotifyAvActionAllowed        // Tiến trình AV thực hiện thao tác được phê duyệt
+} DLP_NOTIFICATION_TYPE;
+
+//
+// Cấu trúc gói tin thông báo từ Kernel gửi ra User-Mode
+//
+typedef struct _DLP_NOTIFICATION_MSG {
+    DLP_NOTIFICATION_TYPE Type;
+    ULONG ProcessId;
+    WCHAR ProcessImageName[260];
+    WCHAR TargetFilePath[512];
+    LARGE_INTEGER Timestamp;
+    NTSTATUS FinalStatus;
+} DLP_NOTIFICATION_MSG, *PDLP_NOTIFICATION_MSG;
+
+//
+// Định nghĩa các lệnh từ User-Mode gửi xuống Driver
+//
+typedef enum _DLP_COMMAND_TYPE {
+    DlpCmdSetPolicy = 3,            // Cập nhật cấu hình bảo vệ (Bật/Tắt, Chế độ mở file)
+    DlpCmdRegisterUsbVolume = 4,    // Đăng ký Volume USB từ UserMode xuống Kernel
+    DlpCmdQueryVolumeStatus = 5     // Truy vấn trạng thái chi tiết của Volume trong Kernel
+} DLP_COMMAND_TYPE;
+
+//
+// Thông tin trạng thái và bộ đếm vi mô của Volume trong Kernel
+//
+typedef struct _DLP_VOLUME_STATUS_INFO {
+    WCHAR VolumeDeviceName[64];
+    ULONG BusType;                  // STORAGE_BUS_TYPE (BusTypeUsb = 7, etc.)
+    ULONG KernelVolumeType;         // DLP_VOLUME_TYPE (0=Unknown, 1=Internal, 2=Usb)
+    BOOLEAN ProtectionEnabled;      // TRUE = ON, FALSE = OFF
+    LONG PolicyGeneration;          // Thế hệ chính sách hiện hành
+    LONG PreCreateCalls;            // Số lần DlpPreCreate đã gọi
+    LONG PreWriteCalls;             // Số lần DlpPreWrite đã gọi
+    LONG DeniedWrites;              // Số lần thao tác ghi bị chặn (Write Protected)
+} DLP_VOLUME_STATUS_INFO, *PDLP_VOLUME_STATUS_INFO;
+
+//
+// Cấu trúc lệnh từ User-Mode gửi xuống Kernel
+//
+typedef struct _DLP_COMMAND_MSG {
+    DLP_COMMAND_TYPE Command;
+    ULONG TargetPid;
+    BOOLEAN EnableDlpBlocking;      // Bật/Tắt tính năng bảo vệ tổng thể
+    BOOLEAN BlockFileOpen;          // TRUE = Chặn mở file hoàn toàn; FALSE = Cho mở file (Chế độ Chỉ Đọc)
+    WCHAR VolumeDeviceName[64];     // Tên Volume vật lý (vd: \Device\HarddiskVolume3)
+} DLP_COMMAND_MSG, *PDLP_COMMAND_MSG;
+
+//
+// Cấu trúc phản hồi từ Driver về User-Mode
+//
+typedef struct _DLP_COMMAND_REPLY {
+    NTSTATUS Status;
+    ULONG ActiveUsbVolumesCount;
+    BOOLEAN IsCurrentVolumeLocked;
+    DLP_VOLUME_STATUS_INFO VolumeStatus; // Trả về thông tin chi tiết khi gọi DlpCmdQueryVolumeStatus
+} DLP_COMMAND_REPLY, *PDLP_COMMAND_REPLY;
+
+#endif // _DLP_COMMON_H_

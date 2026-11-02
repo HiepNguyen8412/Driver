@@ -1,0 +1,116 @@
+;;;
+;;; USB DLP Minifilter Driver INF File
+;;;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = "ActivityMonitor"
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider    = %ManufacturerName%
+DriverVer = 10/29/2026,11.31.17.933
+CatalogFile = DlpMinifilter.cat
+
+[DestinationDirs]
+DefaultDestDir             = 12    ; %windir%\system32\drivers
+DlpDriver.DriverFiles      = 12
+DlpDriver.DriverFilesDel   = 12
+
+[SourceDisksNames]
+1 = %DiskId1%,,,""
+
+[SourceDisksNames.amd64]
+1 = %DiskId1%,,,""
+
+[SourceDisksFiles]
+DlpMinifilter.sys = 1,,
+
+[SourceDisksFiles.amd64]
+DlpMinifilter.sys = 1,,
+
+;;
+;; Default install sections
+;;
+
+[DefaultInstall]
+OptionDesc          = %ServiceDescription%
+CopyFiles           = DlpDriver.DriverFiles
+
+[DefaultInstall.Services]
+AddService          = %ServiceName%,,DlpDriver.Service
+
+[DefaultInstall.NTamd64]
+OptionDesc          = %ServiceDescription%
+CopyFiles           = DlpDriver.DriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService          = %ServiceName%,,DlpDriver.Service
+
+;;
+;; Default uninstall sections
+;;
+
+[DefaultUninstall]
+LegacyUninstall = 1
+DelFiles        = DlpDriver.DriverFilesDel
+
+[DefaultUninstall.Services]
+DelService      = %ServiceName%,0x200
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelFiles        = DlpDriver.DriverFilesDel
+
+[DefaultUninstall.NTamd64.Services]
+DelService      = %ServiceName%,0x200
+
+;;
+;; Services Section
+;;
+
+[DlpDriver.Service]
+DisplayName      = %ServiceName%
+Description      = %ServiceDescription%
+ServiceBinary    = %12%\DlpMinifilter.sys
+Dependencies     = "FltMgr"
+ServiceType      = 2                            ; SERVICE_FILE_SYSTEM_DRIVER
+StartType        = 2                            ; SERVICE_AUTO_START (Tu dong chay cung Windows)
+ErrorControl     = 1                            ; SERVICE_ERROR_NORMAL
+LoadOrderGroup   = "FSFilter Activity Monitor"
+AddReg           = DlpDriver.AddRegistry
+
+;;
+;; Registry Modifications
+;;
+
+[DlpDriver.AddRegistry]
+HKR,,"DebugFlags",0x00010001,0x0
+HKR,,"SupportedFeatures",0x00010001,0x3
+HKR,"Instances","DefaultInstance",0x00000000,%DefaultInstance%
+HKR,"Instances\%Instance1.Name%","Altitude",0x00000000,%Instance1.Altitude%
+HKR,"Instances\%Instance1.Name%","Flags",0x00010001,%Instance1.Flags%
+
+;;
+;; Copy Files
+;;
+
+[DlpDriver.DriverFiles]
+DlpMinifilter.sys,,,0x00000040   ; COPYFLG_OVERWRITE_OLDER_ONLY
+
+[DlpDriver.DriverFilesDel]
+DlpMinifilter.sys
+
+;;
+;; String Definitions
+;;
+
+[Strings]
+ManufacturerName        = "Security Systems Corp"
+ServiceDescription      = "USB DLP Minifilter Driver - Data Leakage Prevention"
+ServiceName             = "DlpMinifilter"
+DriverName              = "DlpMinifilter"
+DefaultInstance         = "DlpMinifilter - Top Instance"
+Instance1.Name          = "DlpMinifilter - Top Instance"
+Instance1.Altitude      = "370050"
+Instance1.Flags         = 0x0          ; Tự động attach vào volume
+DiskId1                 = "USB DLP Minifilter Installation Disk"
+
