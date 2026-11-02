@@ -154,8 +154,18 @@ void PrintVolumeStatus(const std::string& driveInput) {
         std::cout << "DeniedOpens     : " << reply.VolumeStatus.DeniedOpens << "\n";
         std::cout << "------------------------\n\n";
     } else {
-        std::cout << "[-] Truy van trang thai volume that bai. NTSTATUS: 0x" << std::hex << reply.Status 
-                  << " (HRESULT: 0x" << hr << ")\n";
+        if ((ULONG)reply.Status == 0xC0000023 /* STATUS_BUFFER_TOO_SMALL */) {
+            std::cout << "[!] Truy van volume tam thoi that bai do danh sach volume he thong dang thay doi (STATUS_BUFFER_TOO_SMALL: 0xC0000023).\n"
+                      << "    Vui long thu lai sau vai giay (day la trang thai tam thoi khi mount/unmount, khong phai volume khong ton tai).\n\n";
+        } else if ((ULONG)reply.Status == 0xC0000225 /* STATUS_NOT_FOUND */ || (ULONG)reply.Status == 0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */) {
+            std::cout << "[-] Khong tim thay volume duoc Filter Manager quan ly cho: " << driveInput 
+                      << " (STATUS_NOT_FOUND: 0x" << std::hex << (ULONG)reply.Status << ")\n\n";
+        } else if ((ULONG)reply.Status == 0xC0000022 /* STATUS_ACCESS_DENIED */) {
+            std::cout << "[-] Truy cap bi tu choi khi truy van volume (STATUS_ACCESS_DENIED: 0xC0000022).\n\n";
+        } else {
+            std::cout << "[-] Truy van trang thai volume that bai. NTSTATUS: 0x" << std::hex << (ULONG)reply.Status 
+                      << " (HRESULT: 0x" << hr << ")\n\n";
+        }
     }
 }
 

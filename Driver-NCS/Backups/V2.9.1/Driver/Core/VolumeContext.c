@@ -147,7 +147,9 @@ DlpFindVolumeByName(
     }
 
     if (!enumerated || volumeList == NULL) {
-        // Cả 3 lần retry đều gặp STATUS_BUFFER_TOO_SMALL do volume thay đổi liên tục
+        // Cả 3 lần retry đều gặp STATUS_BUFFER_TOO_SMALL do volume thay đổi dồn dập giữa các lần gọi
+        // Đây là lỗi truy vấn tạm thời thất bại (transient failure), không phải volume không tồn tại.
+        DbgPrint("[DLP] DlpFindVolumeByName: Truy van tam thoi that bai sau 3 lan retry do danh sach volume thay doi (STATUS_BUFFER_TOO_SMALL)\n");
         return STATUS_BUFFER_TOO_SMALL;
     }
 
@@ -261,32 +263,41 @@ DlpRegisterUsbVolumeName(
         PFLT_VOLUME volume = NULL;
         PUSB_VOLUME_CONTEXT ctx = NULL;
         if (NT_SUCCESS(DlpFindVolumeByName(VolumeName, &volume)) && volume != NULL) {
-            if (NT_SUCCESS(FltGetVolumeContext(g_DlpData.FilterHandle, volume,
-                                               (PFLT_CONTEXT *)&ctx))) {
-                // Xác minh hai lớp (Zero-Trust): Kernel tự kiểm tra lại loại thiết bị vật lý
-                // Ngăn chặn tuyệt đối trường hợp UserMode gửi nhầm Volume của ổ C:
-                LONG64 currentState = InterlockedCompareExchange64(&ctx->CombinedPolicyState, 0, 0);
-                DLP_VOLUME_TYPE volType = DLP_EXTRACT_TYPE(currentState);
-                if (volType == DlpVolumeUnknown) {
-                    volType = DlpClassifyVolume(volume);
-                }
-                LONG globalEnable = InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0);
-                LONG currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
+            __try {
+                if (NT_SUCCESS(FltGetVolumeContext(g_DlpData.FilterHandle, volume,
+                                                   (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+                    // Xác minh hai lớp (Zero-Trust): Kernel tự kiểm tra lại loại thiết bị vật lý
+                    // Ngăn chặn tuyệt đối trường hợp UserMode gửi nhầm Volume của ổ C:
+                    LONG64 currentState = InterlockedCompareExchange64(&ctx->CombinedPolicyState, 0, 0);
+                    DLP_VOLUME_TYPE volType = DLP_EXTRACT_TYPE(currentState);
+                    if (volType == DlpVolumeUnknown) {
+                        volType = DlpClassifyVolume(volume);
+                    }
+                    LONG globalEnable = InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0);
+                    LONG currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
 
-                if (volType == DlpVolumeUsb) {
-                    DlpSetVolumeState(ctx, DlpVolumeUsb, globalEnable ? TRUE : FALSE, currentGen);
-                    DbgPrint("[DLP] XAC NHAN: Volume %ws dung la USB Storage -> ProtectionEnabled = %d\n",
-                        VolumeName, globalEnable ? 1 : 0);
-                } else if (volType == DlpVolumeInternal) {
-                    DlpSetVolumeState(ctx, DlpVolumeInternal, FALSE, currentGen);
-                    DbgPrint("[DLP] TU CHOI: Volume %ws la o dia noi bo (Internal) -> Khong bao ve!\n", VolumeName);
-                } else {
-                    // DlpVolumeUnknown: Không tự động gán DlpVolumeInternal khi việc xác minh chưa đủ bằng chứng
-                    DbgPrint("[DLP] CANH BAO: Volume %ws chua xac dinh duoc (Unknown) -> Giu DlpVolumeUnknown, khong tu coi la Internal!\n", VolumeName);
+                    if (volType == DlpVolumeUsb) {
+                        DlpSetVolumeState(ctx, DlpVolumeUsb, globalEnable ? TRUE : FALSE, currentGen);
+                        DbgPrint("[DLP] XAC NHAN: Volume %ws dung la USB Storage -> ProtectionEnabled = %d\n",
+                            VolumeName, globalEnable ? 1 : 0);
+                    } else if (volType == DlpVolumeInternal) {
+                        DlpSetVolumeState(ctx, DlpVolumeInternal, FALSE, currentGen);
+                        DbgPrint("[DLP] TU CHOI: Volume %ws la o dia noi bo (Internal) -> Khong bao ve!\n", VolumeName);
+                    } else {
+                        // DlpVolumeUnknown: Không tự động gán DlpVolumeInternal khi việc xác minh chưa đủ bằng chứng
+                        DbgPrint("[DLP] CANH BAO: Volume %ws chua xac dinh duoc (Unknown) -> Giu DlpVolumeUnknown, khong tu coi la Internal!\n", VolumeName);
+                    }
+                    FltReleaseContext(ctx);
+                    ctx = NULL;
                 }
-                FltReleaseContext(ctx);
             }
-            FltObjectDereference(volume);
+            __finally {
+                if (ctx != NULL) {
+                    FltReleaseContext(ctx);
+                    ctx = NULL;
+                }
+                FltObjectDereference(volume);
+            }
         }
     }
 }

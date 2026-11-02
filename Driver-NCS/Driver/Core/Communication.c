@@ -225,41 +225,58 @@ DlpPortMessageNotify(
                 // Tránh triệt để việc bị chính cơ chế Lockdown chặn trả về STATUS_ACCESS_DENIED (0xC0000022).
                 NTSTATUS queryStatus = DlpFindVolumeByName(localCmd.VolumeDeviceName, &volume);
                 if (NT_SUCCESS(queryStatus) && volume != NULL) {
-                    queryStatus = FltGetVolumeContext(g_DlpData.FilterHandle, volume, (PFLT_CONTEXT *)&ctx);
-                    if (NT_SUCCESS(queryStatus) && ctx != NULL) {
-                        LONG64 state = InterlockedCompareExchange64(&ctx->CombinedPolicyState, 0, 0);
-                        DLP_VOLUME_TYPE type = DLP_EXTRACT_TYPE(state);
-                        BOOLEAN enabled = DLP_EXTRACT_ENABLED(state);
-                        LONG gen = DLP_EXTRACT_GEN(state);
+                    __try {
+                        queryStatus = FltGetVolumeContext(g_DlpData.FilterHandle, volume, (PFLT_CONTEXT *)&ctx);
+                        if (NT_SUCCESS(queryStatus) && ctx != NULL) {
+                            LONG64 state = InterlockedCompareExchange64(&ctx->CombinedPolicyState, 0, 0);
+                            DLP_VOLUME_TYPE type = DLP_EXTRACT_TYPE(state);
+                            BOOLEAN enabled = DLP_EXTRACT_ENABLED(state);
+                            LONG gen = DLP_EXTRACT_GEN(state);
 
-                        STORAGE_BUS_TYPE busType = (STORAGE_BUS_TYPE)ctx->BusType;
-                        if (busType == BusTypeUnknown) {
-                            PDEVICE_OBJECT diskDev = NULL;
-                            if (NT_SUCCESS(FltGetDiskDeviceObject(volume, &diskDev)) && diskDev != NULL) {
-                                DlpQueryStorageBusType(diskDev, &busType);
-                                ObDereferenceObject(diskDev);
+                            STORAGE_BUS_TYPE busType = (STORAGE_BUS_TYPE)ctx->BusType;
+                            if (busType == BusTypeUnknown) {
+                                PDEVICE_OBJECT diskDev = NULL;
+                                if (NT_SUCCESS(FltGetDiskDeviceObject(volume, &diskDev)) && diskDev != NULL) {
+                                    DlpQueryStorageBusType(diskDev, &busType);
+                                    ObDereferenceObject(diskDev);
+                                }
                             }
+
+                            RtlStringCchCopyW(localReply.VolumeStatus.VolumeDeviceName, 64, localCmd.VolumeDeviceName);
+                            localReply.VolumeStatus.BusType = (ULONG)busType;
+                            localReply.VolumeStatus.KernelVolumeType = (ULONG)type;
+                            localReply.VolumeStatus.ProtectionEnabled = enabled;
+                            localReply.VolumeStatus.PolicyGeneration = gen;
+                            localReply.VolumeStatus.PreCreateCalls = InterlockedCompareExchange(&ctx->PreCreateCalls, 0, 0);
+                            localReply.VolumeStatus.PreWriteCalls = InterlockedCompareExchange(&ctx->PreWriteCalls, 0, 0);
+                            localReply.VolumeStatus.DeniedWrites = InterlockedCompareExchange(&ctx->DeniedWrites, 0, 0);
+                            localReply.VolumeStatus.PostCreateCalls = InterlockedCompareExchange(&ctx->PostCreateCalls, 0, 0);
+                            localReply.VolumeStatus.DeniedOpens = InterlockedCompareExchange(&ctx->DeniedOpens, 0, 0);
+
+                            localReply.Status = STATUS_SUCCESS;
+                            FltReleaseContext(ctx);
+                            ctx = NULL;
+                        } else {
+                            localReply.Status = queryStatus;
                         }
-
-                        RtlStringCchCopyW(localReply.VolumeStatus.VolumeDeviceName, 64, localCmd.VolumeDeviceName);
-                        localReply.VolumeStatus.BusType = (ULONG)busType;
-                        localReply.VolumeStatus.KernelVolumeType = (ULONG)type;
-                        localReply.VolumeStatus.ProtectionEnabled = enabled;
-                        localReply.VolumeStatus.PolicyGeneration = gen;
-                        localReply.VolumeStatus.PreCreateCalls = InterlockedCompareExchange(&ctx->PreCreateCalls, 0, 0);
-                        localReply.VolumeStatus.PreWriteCalls = InterlockedCompareExchange(&ctx->PreWriteCalls, 0, 0);
-                        localReply.VolumeStatus.DeniedWrites = InterlockedCompareExchange(&ctx->DeniedWrites, 0, 0);
-                        localReply.VolumeStatus.PostCreateCalls = InterlockedCompareExchange(&ctx->PostCreateCalls, 0, 0);
-                        localReply.VolumeStatus.DeniedOpens = InterlockedCompareExchange(&ctx->DeniedOpens, 0, 0);
-
-                        localReply.Status = STATUS_SUCCESS;
-                        FltReleaseContext(ctx);
-                    } else {
-                        localReply.Status = queryStatus;
                     }
-                    FltObjectDereference(volume);
+                    __finally {
+                        // Bảo đảm reference của volume và context LUÔN được giải phóng ở mọi nhánh thoát
+                        if (ctx != NULL) {
+                            FltReleaseContext(ctx);
+                            ctx = NULL;
+                        }
+                        FltObjectDereference(volume);
+                    }
                 } else {
                     localReply.Status = queryStatus;
+                    if (queryStatus == STATUS_BUFFER_TOO_SMALL) {
+                        DbgPrint("[DLP] QueryVolumeStatus: Truy van tam thoi that bai cho %ws (STATUS_BUFFER_TOO_SMALL, he thong dang thay doi volume)\n",
+                            localCmd.VolumeDeviceName);
+                    } else if (queryStatus == STATUS_NOT_FOUND) {
+                        DbgPrint("[DLP] QueryVolumeStatus: Khong tim thay volume %ws duoc Filter Manager quan ly\n",
+                            localCmd.VolumeDeviceName);
+                    }
                 }
             } else {
                 localReply.Status = STATUS_INVALID_PARAMETER;
