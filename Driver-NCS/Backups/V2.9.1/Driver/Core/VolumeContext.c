@@ -84,6 +84,8 @@ DlpFindVolumeByName(
         return STATUS_INVALID_PARAMETER;
     }
 
+    BOOLEAN enumerated = FALSE;
+
     //
     // Vòng lặp cấp phát và liệt kê volume có cơ chế retry tối đa 3 lần
     // Phòng ngừa trường hợp USB được cắm/tháo giữa 2 lần gọi khiến số lượng volume thay đổi.
@@ -103,11 +105,18 @@ DlpFindVolumeByName(
             return STATUS_NOT_FOUND;
         }
 
+        // Kiểm tra an toàn chống tràn số nguyên (integer overflow)
+        if (numberVolumes > 1024) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
         // Cấp phát dư thêm phần tử để phòng ngừa volume mới mount tức thì
         ULONG allocatedCount = numberVolumes + 4;
+        SIZE_T allocBytes = (SIZE_T)allocatedCount * sizeof(PFLT_VOLUME);
+
         volumeList = (PFLT_VOLUME *)ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
-            allocatedCount * sizeof(PFLT_VOLUME),
+            allocBytes,
             DLP_POOL_TAG
         );
         if (volumeList == NULL) {
@@ -128,15 +137,18 @@ DlpFindVolumeByName(
 
         if (!NT_SUCCESS(status)) {
             ExFreePoolWithTag(volumeList, DLP_POOL_TAG);
+            volumeList = NULL;
             return status;
         }
 
         // Liệt kê thành công, thoát vòng lặp retry
+        enumerated = TRUE;
         break;
     }
 
-    if (volumeList == NULL || !NT_SUCCESS(status)) {
-        return NT_SUCCESS(status) ? STATUS_NOT_FOUND : status;
+    if (!enumerated || volumeList == NULL) {
+        // Cả 3 lần retry đều gặp STATUS_BUFFER_TOO_SMALL do volume thay đổi liên tục
+        return STATUS_BUFFER_TOO_SMALL;
     }
 
     //
