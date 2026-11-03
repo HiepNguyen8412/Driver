@@ -182,7 +182,11 @@ static ViewerState g_Viewer = { 0 };
 static const WCHAR USB_VIEWER_CLASS[] = L"DlpUsbReadOnlyViewerClass";
 static BOOL g_ClientViewerMode = FALSE;
 
+#define WM_DLP_NOTIFY_EVENT (WM_USER + 102)
+
 // Khai báo hàm
+void ConvertNtPathToDosPath(const WCHAR* ntPath, WCHAR* dosPath, size_t maxLen);
+void ProcessDlpNotification(HWND hWnd, const DLP_NOTIFICATION_MSG* notify);
 void AddEventToHistory(const WCHAR* procName, ULONG pid, const WCHAR* filePath, const WCHAR* actionStr, const WCHAR* resultStr, BOOL isViolation);
 void AppendLogToFile(const WCHAR* dateStr, const WCHAR* timeStr, const WCHAR* processName, ULONG pid, const WCHAR* filePath, const WCHAR* statusStr, const WCHAR* actionStr);
 BOOL SendDlpPolicyToDriver(BOOL bEnable, BOOL bBlockFileOpen);
@@ -893,6 +897,115 @@ void AppendLogToFile(const WCHAR* dateStr, const WCHAR* timeStr, const WCHAR* pr
     }
 }
 
+//
+// Chuyển đổi đường dẫn NT Device Path (\Device\HarddiskVolumeX\...) sang DOS Drive Path (E:\...)
+//
+void ConvertNtPathToDosPath(const WCHAR* ntPath, WCHAR* dosPath, size_t maxLen) {
+    if (ntPath == NULL || dosPath == NULL || maxLen == 0) return;
+
+    // Nếu ntPath đã là DOS path (ví dụ "E:\...")
+    if (iswalpha(ntPath[0]) && ntPath[1] == L':') {
+        StringCchCopyW(dosPath, maxLen, ntPath);
+        return;
+    }
+
+    // Quét các ký tự ổ đĩa từ A-Z để tìm device mapping tương ứng
+    for (char c = 'A'; c <= 'Z'; c++) {
+        WCHAR drive[3] = { (WCHAR)c, L':', L'\0' };
+        WCHAR target[MAX_PATH] = { 0 };
+        if (QueryDosDeviceW(drive, target, ARRAYSIZE(target)) != 0) {
+            size_t targetLen = wcslen(target);
+            if (_wcsnicmp(ntPath, target, targetLen) == 0 &&
+                (ntPath[targetLen] == L'\\' || ntPath[targetLen] == L'\0')) {
+                StringCchPrintfW(dosPath, maxLen, L"%s%s", drive, ntPath + targetLen);
+                return;
+            }
+        }
+    }
+
+    // Nếu không khớp volume nào, sao chép nguyên dạng
+    StringCchCopyW(dosPath, maxLen, ntPath);
+}
+
+//
+// Xử lý sự kiện chặn I/O nhận được từ Kernel trên luồng giao diện chính (UI Thread)
+//
+void ProcessDlpNotification(HWND hWnd, const DLP_NOTIFICATION_MSG* notify) {
+    if (notify == NULL) return;
+
+    time_t rawtime;
+    time(&rawtime);
+    struct tm timeinfo;
+    localtime_s(&timeinfo, &rawtime);
+    WCHAR timeStr[16];
+    wcsftime(timeStr, 16, L"%H:%M:%S", &timeinfo);
+    WCHAR dateStr[16];
+    wcsftime(dateStr, 16, L"%Y-%m-%d", &timeinfo);
+
+    WCHAR procName[64];
+    if (notify->ProcessImageName[0] != L'\0') {
+        StringCchCopyW(procName, 64, notify->ProcessImageName);
+    } else {
+        StringCchCopyW(procName, 64, L"Tiến trình");
+    }
+
+    WCHAR dosPath[512] = { 0 };
+    ConvertNtPathToDosPath(notify->TargetFilePath, dosPath, ARRAYSIZE(dosPath));
+
+    BOOL isLockdownDeny = (notify->FinalStatus == (NTSTATUS)0xC0000022L);
+    const WCHAR* action = isLockdownDeny ?
+        L"Chặn mở / đọc file trên USB" : L"Chặn tạo / ghi / sửa / xóa file";
+    const WCHAR* result = isLockdownDeny ?
+        L"ACCESS DENIED (0xC0000022)" : L"WRITE PROTECTED (0xC00000A2)";
+    const WCHAR* status = isLockdownDeny ?
+        L"STATUS_ACCESS_DENIED (0xC0000022)" : L"STATUS_MEDIA_WRITE_PROTECTED (0xC00000A2)";
+
+    // 1. Luôn ghi nhật ký kiểm toán vào file DlpEvents.log (Lossless audit)
+    AppendLogToFile(dateStr, timeStr, procName, notify->ProcessId, dosPath, status, action);
+
+    // 2. Chống spam / gộp sự kiện trùng lặp (Anti-spam / debounce trong 2 giây)
+    static WCHAR s_LastPath[512] = { 0 };
+    static ULONG s_LastPid = 0;
+    static NTSTATUS s_LastStatus = 0;
+    static ULONGLONG s_LastTick = 0;
+
+    ULONGLONG currentTick = GetTickCount64();
+    BOOL isSpam = (s_LastPid == notify->ProcessId &&
+                   s_LastStatus == notify->FinalStatus &&
+                   _wcsicmp(s_LastPath, dosPath) == 0 &&
+                   (currentTick - s_LastTick) < 2000);
+
+    s_LastPid = notify->ProcessId;
+    s_LastStatus = notify->FinalStatus;
+    StringCchCopyW(s_LastPath, ARRAYSIZE(s_LastPath), dosPath);
+    s_LastTick = currentTick;
+
+    // 3. Cập nhật bảng sự kiện UI nếu không bị spam
+    if (!isSpam) {
+        AddEventToHistory(procName, notify->ProcessId, dosPath, action, result, TRUE);
+    }
+
+    // 4. Bắn thông báo Toast Balloon chuyên dụng nếu không bị spam
+    if (!isSpam) {
+        if (isLockdownDeny) {
+            WCHAR balloonMsg[256];
+            StringCchPrintfW(balloonMsg, 256,
+                L"Không thể mở %s vì USB đang ở chế độ Khóa mở file hoàn toàn.\n"
+                L"Ứng dụng: %s · STATUS_ACCESS_DENIED",
+                dosPath, procName);
+            ShowTrayBalloon(hWnd, L"DLP — Đã chặn mở file", balloonMsg);
+        } else {
+            WCHAR balloonMsg[256];
+            StringCchPrintfW(balloonMsg, 256,
+                L"Tiến trình %s (PID: %u) bị chặn ghi/sửa trên USB: %s.\nĐã lưu vào DlpEvents.log",
+                procName, notify->ProcessId, action);
+            ShowTrayBalloon(hWnd, L"Cảnh báo DLP: USB được bảo vệ", balloonMsg);
+        }
+    }
+
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
 // Luồng nền liên tục lắng nghe thông báo chặn file từ Minifilter Driver
 //
 DWORD WINAPI ListenerThread(LPVOID lpParam) {
@@ -948,41 +1061,15 @@ DWORD WINAPI ListenerThread(LPVOID lpParam) {
         if (hr == S_OK) {
             PDLP_NOTIFICATION_MSG notify = &msgBuffer.Notification;
 
-        if (notify->Type == DlpNotifyFileBlocked) {
-                time_t rawtime;
-                time(&rawtime);
-                struct tm timeinfo;
-                localtime_s(&timeinfo, &rawtime);
-                WCHAR timeStr[16];
-                wcsftime(timeStr, 16, L"%H:%M:%S", &timeinfo);
-                WCHAR dateStr[16];
-                wcsftime(dateStr, 16, L"%Y-%m-%d", &timeinfo);
-
-                WCHAR procName[64];
-                if (notify->ProcessImageName[0] != L'\0') {
-                    StringCchCopyW(procName, 64, notify->ProcessImageName);
-                } else {
-                    StringCchCopyW(procName, 64, L"Tiến trình");
+            if (notify->Type == DlpNotifyFileBlocked) {
+                // Chuyển sự kiện sang luồng giao diện chính để xử lý an toàn và tuần tự
+                PDLP_NOTIFICATION_MSG pMsg = (PDLP_NOTIFICATION_MSG)malloc(sizeof(DLP_NOTIFICATION_MSG));
+                if (pMsg != NULL) {
+                    *pMsg = *notify;
+                    if (!PostMessageW(g_App.hWnd, WM_DLP_NOTIFY_EVENT, 0, (LPARAM)pMsg)) {
+                        free(pMsg);
+                    }
                 }
-
-                const WCHAR* action = (notify->FinalStatus == (NTSTATUS)0xC0000022L) ?
-                    L"Chặn mở / đọc file trên USB" : L"Chặn tạo / ghi / sửa / xóa file";
-                const WCHAR* result = (notify->FinalStatus == (NTSTATUS)0xC0000022L) ?
-                    L"ACCESS DENIED (0xC0000022)" : L"WRITE PROTECTED (0xC00000A2)";
-                const WCHAR* status = (notify->FinalStatus == (NTSTATUS)0xC0000022L) ?
-                    L"STATUS_ACCESS_DENIED (0xC0000022)" : L"STATUS_MEDIA_WRITE_PROTECTED (0xC00000A2)";
-
-                // Ghi vào RAM và File
-                AddEventToHistory(procName, notify->ProcessId, notify->TargetFilePath, action, result, TRUE);
-                AppendLogToFile(dateStr, timeStr, procName, notify->ProcessId, notify->TargetFilePath, status, action);
-
-                // Bắn thông báo Toast
-                WCHAR balloonMsg[256];
-                StringCchPrintfW(balloonMsg, 256, L"Tiến trình %s (PID: %u) bị chặn trên USB: %s.\nĐã lưu vào DlpEvents.log",
-                    procName, notify->ProcessId, action);
-                ShowTrayBalloon(g_App.hWnd, L"Cảnh báo DLP: USB được bảo vệ", balloonMsg);
-
-                InvalidateRect(g_App.hWnd, NULL, FALSE);
             }
         } else {
             DWORD winErr = HRESULT_CODE(hr);
@@ -1844,6 +1931,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_PAINT:
             OnPaint(hWnd);
             return 0;
+
+        case WM_DLP_NOTIFY_EVENT: {
+            PDLP_NOTIFICATION_MSG notify = (PDLP_NOTIFICATION_MSG)lParam;
+            if (notify != NULL) {
+                ProcessDlpNotification(hWnd, notify);
+                free(notify);
+            }
+            return 0;
+        }
 
         case WM_LBUTTONDOWN:
             OnLButtonDown(hWnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));

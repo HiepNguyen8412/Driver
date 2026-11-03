@@ -54,13 +54,17 @@ DlpDeny(
 }
 
 static VOID
-DlpNotifyDeniedBestEffort(_In_ PFLT_CALLBACK_DATA Data)
+DlpNotifyDeniedBestEffort(
+    _In_ PFLT_CALLBACK_DATA Data,
+    _In_ NTSTATUS DenyStatus
+)
 {
     PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
     HANDLE pid;
 
-    // Prototype only: the existing notification sender is synchronous (500 ms).
-    // Never execute it on a paging path or at raised IRQL.
+    // Gửi sự kiện theo cơ chế best-effort (Timeout = 0, non-blocking).
+    // Quyết định chặn I/O của Kernel hoàn toàn độc lập với việc GUI có nhận được sự kiện hay không.
+    // Tuyệt đối không thực thi trên paging path hoặc khi IRQL != PASSIVE_LEVEL.
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         (Data->Iopb->IrpFlags & IRP_PAGING_IO) != 0) {
         return;
@@ -70,11 +74,11 @@ DlpNotifyDeniedBestEffort(_In_ PFLT_CALLBACK_DATA Data)
     if (NT_SUCCESS(FltGetFileNameInformation(
         Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo))) {
         DlpSendNotificationToUserMode(DlpNotifyFileBlocked, pid,
-                                      &nameInfo->Name, STATUS_MEDIA_WRITE_PROTECTED);
+                                      &nameInfo->Name, DenyStatus);
         FltReleaseFileNameInformation(nameInfo);
     } else {
         DlpSendNotificationToUserMode(DlpNotifyFileBlocked, pid,
-                                      NULL, STATUS_MEDIA_WRITE_PROTECTED);
+                                      NULL, DenyStatus);
     }
 }
 
@@ -155,7 +159,7 @@ DlpPreCreate(
     // FILE_OPEN_IF is intentionally denied even when the file already exists.
     if (disposition != FILE_OPEN || (options & FILE_DELETE_ON_CLOSE) != 0 ||
         DlpRequestsWriteAccess(desiredAccess)) {
-        DlpNotifyDeniedBestEffort(Data);
+        DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
         return DlpDeny(Data, FltObjects);
     }
 
@@ -170,7 +174,7 @@ DlpPreCreate(
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
     if ((options & FILE_NON_DIRECTORY_FILE) != 0) {
-        DlpNotifyDeniedBestEffort(Data);
+        DlpNotifyDeniedBestEffort(Data, STATUS_ACCESS_DENIED);
         PUSB_VOLUME_CONTEXT ctx = NULL;
         if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
             InterlockedIncrement(&ctx->DeniedOpens);
@@ -381,7 +385,7 @@ DlpPostCreate(
         FltReleaseContext(ctx);
     }
 
-    DlpNotifyDeniedBestEffort(Data);
+    DlpNotifyDeniedBestEffort(Data, STATUS_ACCESS_DENIED);
 
     if (nameInfo != NULL) {
         FltReleaseFileNameInformation(nameInfo);
@@ -525,6 +529,8 @@ DlpPreRead(
             isDir ? 1 : 0);
     }
 
+    DlpNotifyDeniedBestEffort(Data, STATUS_ACCESS_DENIED);
+
     if (nameInfo != NULL) {
         FltReleaseFileNameInformation(nameInfo);
     }
@@ -557,7 +563,7 @@ DlpPreSetInformation(
     if (FLT_IS_FASTIO_OPERATION(Data)) {
         return FLT_PREOP_DISALLOW_FASTIO;
     }
-    DlpNotifyDeniedBestEffort(Data);
+    DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
     return DlpDeny(Data, FltObjects);
 }
 
@@ -584,7 +590,7 @@ DlpPreWrite(
     if (FLT_IS_FASTIO_OPERATION(Data)) {
         return FLT_PREOP_DISALLOW_FASTIO;
     }
-    DlpNotifyDeniedBestEffort(Data);
+    DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
     return DlpDeny(Data, FltObjects); // Includes cached/noncached/paging writes.
 }
 
@@ -601,7 +607,7 @@ DlpPreMetadataMutation(
     if (FLT_IS_FASTIO_OPERATION(Data)) {
         return FLT_PREOP_DISALLOW_FASTIO;
     }
-    DlpNotifyDeniedBestEffort(Data);
+    DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
     return DlpDeny(Data, FltObjects);
 }
 
@@ -631,7 +637,7 @@ DlpPreFileSystemControl(
     case FSCTL_DELETE_REPARSE_POINT:
     case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
     case FSCTL_OFFLOAD_WRITE:
-        DlpNotifyDeniedBestEffort(Data);
+        DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
         return DlpDeny(Data, FltObjects);
     default:
         // Not a comprehensive FSCTL whitelist! Extend for your Windows/FS matrix.

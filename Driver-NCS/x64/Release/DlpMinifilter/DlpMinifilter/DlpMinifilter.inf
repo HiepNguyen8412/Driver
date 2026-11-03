@@ -7,7 +7,7 @@ Signature   = "$Windows NT$"
 Class       = "ActivityMonitor"
 ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
 Provider    = %ManufacturerName%
-DriverVer = 11/02/2026,19.19.29.815
+DriverVer = 11/03/2026,9.15.5.971
 CatalogFile = DlpMinifilter.cat
 
 [DestinationDirs]
