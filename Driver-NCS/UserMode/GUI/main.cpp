@@ -633,7 +633,7 @@ BOOL SendDlpPolicyToDriver(BOOL bEnable, BOOL bBlockFileOpen) {
     DLP_COMMAND_MSG cmd = {};
     cmd.Command = DlpCmdSetPolicy;
     cmd.EnableDlpBlocking = bEnable;
-    cmd.BlockFileOpen = bBlockFileOpen;
+    cmd.BlockFileOpen = FALSE; // Total Lockdown da duoc loai bo; luon giu FALSE (Che do Chong ghi / Read-Only)
 
     DLP_COMMAND_REPLY reply = { 0 };
     DWORD bytesReturned = 0;
@@ -1404,19 +1404,11 @@ void OnPaint(HWND hWnd) {
         g.DrawString(L"CHÍNH SÁCH BẢO VỆ USB TẦNG KERNEL", -1, &cardTitleFont, PointF((REAL)(marginX + 18), (REAL)(curY + 12)), &textWhite);
 
         SolidBrush mSub(Palette::TextMuted);
-        if (g_App.BlockFileOpen) {
-            g.DrawString(
-                L"Chế độ hiện tại: KHÓA MỞ FILE (Vào USB duyệt thư mục, nhưng chặn mở/chạy mọi file với ACCESS_DENIED).\n"
-                L"Được bảo vệ trực tiếp bởi Minifilter Driver (Altitude 370050).",
-                -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 32)), &mSub
-            );
-        } else {
-            g.DrawString(
-                L"Chế độ hiện tại: CHỈ ĐỌC (READ-ONLY) (Cho phép mở file xem/đọc; chặn tuyệt đối ghi đè, tạo mới, sửa đổi, xóa).\n"
-                L"Được bảo vệ trực tiếp bởi Minifilter Driver (Altitude 370050).",
-                -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 32)), &mSub
-            );
-        }
+        g.DrawString(
+            L"Chế độ hiện tại: CHỐNG GHI USB (READ-ONLY) (Cho phép mở và đọc file; chặn lưu, ghi đè, tạo file tạm và xóa).\n"
+            L"Được bảo vệ trực tiếp bởi Minifilter Driver (Altitude 370050).",
+            -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 32)), &mSub
+        );
 
         // Nút gạt Master
         int swX = marginX + contentW - 74;
@@ -1441,39 +1433,22 @@ void OnPaint(HWND hWnd) {
 
         curY += masterH + 12;
 
-        // A2. Bộ chọn Chế độ Bảo vệ (Lockdown vs Read-Only)
-        int modeCardH = 76;
+        // A2. Thông tin chính sách bảo vệ: Chống ghi dữ liệu (Read-Only)
+        int modeCardH = 74;
         SolidBrush modeCardBg(Palette::Surface);
         Pen modeCardBorder(Palette::Border, 1.0f);
         DrawRoundedRect(g, &modeCardBg, &modeCardBorder, marginX, curY, contentW, modeCardH, 10);
 
-        SolidBrush modeTitle(Palette::TextSecondary);
-        g.DrawString(L"LỰA CHỌN CHẾ ĐỘ BẢO VỆ:", -1, &boldFont, PointF((REAL)(marginX + 18), (REAL)(curY + 10)), &modeTitle);
+        SolidBrush modeTitle(Palette::Text);
+        g.DrawString(L"CHÍNH SÁCH BẢO VỆ USB: CHỐNG GHI DỮ LIỆU (READ-ONLY)", -1, &boldFont, PointF((REAL)(marginX + 18), (REAL)(curY + 12)), &modeTitle);
 
-        // Nút 1: Khóa mở file hoàn toàn (Total Lockdown)
-        int btnW = (contentW - 36 - 16) / 2;
-        int btn1X = marginX + 18;
-        int btnY = curY + 32;
-        int btnH = 32;
-        SetRect(&g_App.ModeLockdownRect, btn1X, btnY, btn1X + btnW, btnY + btnH);
+        SolidBrush modeDesc(Palette::TextSecondary);
+        g.DrawString(L"• Cho phép mở và đọc file trên USB bằng mọi ứng dụng (Word, VS Code, Notepad...)\n"
+                     L"• Chặn lưu đè (Ctrl+S), AutoSave, tạo file mới/file tạm và xóa file trên USB.",
+                     -1, &bodyFont, PointF((REAL)(marginX + 18), (REAL)(curY + 34)), &modeDesc);
 
-        const BOOL isLockdown = g_App.BlockFileOpen;
-        const Color btn1Bg = isLockdown ? Palette::DangerSoft : Palette::SurfaceSubtle;
-        const Color btn1Border = isLockdown ? Palette::Danger : Palette::Border;
-        const Color btn1Fg = isLockdown ? Palette::DangerText : Palette::TextSecondary;
-        const WCHAR* btn1Text = isLockdown ? L"✓ 1. Khóa mở file hoàn toàn (Lockdown)" : L"1. Khóa mở file hoàn toàn (Lockdown)";
-        DrawModernButton(g, btn1X, btnY, btnW, btnH, btn1Text, btn1Bg, btn1Border, btn1Fg, NULL);
-
-        // Nút 2: Chế độ Chỉ đọc (Read-Only)
-        int btn2X = btn1X + btnW + 16;
-        SetRect(&g_App.ModeReadOnlyRect, btn2X, btnY, btn2X + btnW, btnY + btnH);
-
-        const BOOL isReadOnly = !g_App.BlockFileOpen;
-        const Color btn2Bg = isReadOnly ? Palette::SuccessSoft : Palette::SurfaceSubtle;
-        const Color btn2Border = isReadOnly ? Palette::Success : Palette::Border;
-        const Color btn2Fg = isReadOnly ? Palette::Success : Palette::TextSecondary;
-        const WCHAR* btn2Text = isReadOnly ? L"✓ 2. Chế độ Chỉ đọc (Read-Only)" : L"2. Chế độ Chỉ đọc (Read-Only)";
-        DrawModernButton(g, btn2X, btnY, btnW, btnH, btn2Text, btn2Bg, btn2Border, btn2Fg, NULL);
+        SetRectEmpty(&g_App.ModeLockdownRect);
+        SetRectEmpty(&g_App.ModeReadOnlyRect);
 
         curY += modeCardH + 16;
 
@@ -1598,7 +1573,7 @@ void OnPaint(HWND hWnd) {
         // ==========================================
 
         // Card 1: Các thao tác ĐƯỢC PHÉP
-        int allowedCardH = 110;
+        int allowedCardH = 132;
         SolidBrush allowBg(Palette::Surface);
         Pen allowPen(Palette::Success, 1.2f);
         DrawRoundedRect(g, &allowBg, &allowPen, marginX, curY, contentW, allowedCardH, 8);
@@ -1608,36 +1583,40 @@ void OnPaint(HWND hWnd) {
             PointF((REAL)(marginX + 18), (REAL)(curY + 14)), &allowTitle);
 
         SolidBrush allowBody(Palette::TextSecondary);
-        g.DrawString(L"• Cho phép cắm và kết nối an toàn các thiết bị lưu trữ USB vào máy tính.", -1,
-            &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 40)), &allowBody);
         g.DrawString(L"• Cho phép mở ổ đĩa USB trong Windows File Explorer (E:\\, F:\\...) và duyệt cây thư mục.", -1,
+            &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 40)), &allowBody);
+        g.DrawString(L"• Cho phép mở và đọc file trên USB bằng Word, Excel, VS Code, Notepad và mọi ứng dụng khác.", -1,
             &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 62)), &allowBody);
-        g.DrawString(L"• Cho phép xem danh sách tên file, dung lượng và thuộc tính tệp tin trong thư mục.", -1,
+        g.DrawString(L"• Cho phép chỉnh sửa nội dung trong bộ nhớ RAM của ứng dụng khi đang làm việc.", -1,
             &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 84)), &allowBody);
+        g.DrawString(L"• Cho phép 'Save As' (Lưu tệp bản sao) từ USB sang các ổ đĩa cục bộ trên máy tính (C:\\, D:\\...).", -1,
+            &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 106)), &allowBody);
 
         curY += allowedCardH + 16;
 
         // Card 2: Các thao tác BỊ CHẶN TUYỆT ĐỐI (BLOCKED)
-        int blockCardH = 160;
+        int blockCardH = 180;
         SolidBrush blockBg(Palette::Surface);
         Pen blockPen(Palette::Danger, 1.2f);
         DrawRoundedRect(g, &blockBg, &blockPen, marginX, curY, contentW, blockCardH, 8);
 
         SolidBrush blockTitle(Palette::Danger);
-        g.DrawString(L"THAO TÁC BỊ CHẶN TUYỆT ĐỐI TẦNG KERNEL (BLOCKED)", -1, &cardTitleFont,
+        g.DrawString(L"THAO TÁC BỊ CHẶN TUYỆT ĐỐI TẦNG KERNEL (STATUS_MEDIA_WRITE_PROTECTED)", -1, &cardTitleFont,
             PointF((REAL)(marginX + 18), (REAL)(curY + 14)), &blockTitle);
 
         SolidBrush blockBody(Palette::TextSecondary);
-        g.DrawString(L"• CHẶN MỞ VÀ ĐỌC FILE: Mọi phần mềm (Notepad, Word, VS Code...) đều không thể mở file trên USB.", -1,
+        g.DrawString(L"• CHẶN LƯU VÀO USB (Ctrl + S): Chặn hoàn toàn thao tác ghi lại dữ liệu đã sửa vào file trên USB.", -1,
             &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 40)), &blockBody);
-        g.DrawString(L"• CHẶN THỰC THI: Không cho phép chạy tệp tin ứng dụng hoặc kịch bản (.exe, .bat, .cmd, .ps1, .vbs...).", -1,
+        g.DrawString(L"• CHẶN TỰ ĐỘNG LƯU (AutoSave): Chặn mọi tiến trình ứng dụng ngầm cố gắng lưu tự động lên USB.", -1,
             &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 62)), &blockBody);
-        g.DrawString(L"• CHẶN SAO CHÉP & TẠO MỚI: Không cho phép tạo file/thư mục mới hoặc copy dữ liệu từ máy vào USB.", -1,
+        g.DrawString(L"• CHẶN SAVE AS SANG USB: Chặn lưu file mới hoặc tạo bản sao vào bất kỳ thư mục nào trên USB.", -1,
             &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 84)), &blockBody);
-        g.DrawString(L"• CHẶN CHỈNH SỬA & LƯU ĐÈ: Không cho phép sửa hay ghi đè nội dung file (Write Protected).", -1,
+        g.DrawString(L"• CHẶN GHI ĐÈ FILE CŨ: Chặn mở với cờ FILE_OVERWRITE / FILE_SUPERSEDE và chặn thu hẹp kích thước file.", -1,
             &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 106)), &blockBody);
-        g.DrawString(L"• CHẶN ĐỔI TÊN & XÓA: Không cho phép đổi tên hoặc xóa bất kỳ file/thư mục nào trên USB.", -1,
+        g.DrawString(L"• CHẶN TẠO FILE TẠM TRÊN USB: Chặn ứng dụng tạo các tệp tin tạm (.tmp, ~$xxx) trên phân vùng USB.", -1,
             &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 128)), &blockBody);
+        g.DrawString(L"• CHẶN ĐỔI TÊN & XÓA: Chặn đổi tên (SetRenameInfo) hoặc xóa file/thư mục (SetDispositionInfo).", -1,
+            &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 150)), &blockBody);
 
         curY += blockCardH + 16;
 
@@ -1808,30 +1787,6 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
     // THAO TÁC TRÊN TAB 0: TỔNG QUAN & USB
     // ==========================================
     if (g_App.CurrentTab == 0) {
-        // Nút chọn Chế độ 1: Khóa mở file hoàn toàn
-        if (PtInRect(&g_App.ModeLockdownRect, pt)) {
-            if (!g_App.BlockFileOpen) {
-                g_App.BlockFileOpen = TRUE;
-                if (g_App.bConnected) {
-                    SendDlpPolicyToDriver(g_App.MasterDlpEnabled, g_App.BlockFileOpen);
-                }
-                InvalidateRect(hWnd, NULL, FALSE);
-            }
-            return;
-        }
-
-        // Nút chọn Chế độ 2: Chỉ đọc (Read-Only)
-        if (PtInRect(&g_App.ModeReadOnlyRect, pt)) {
-            if (g_App.BlockFileOpen) {
-                g_App.BlockFileOpen = FALSE;
-                if (g_App.bConnected) {
-                    SendDlpPolicyToDriver(g_App.MasterDlpEnabled, g_App.BlockFileOpen);
-                }
-                InvalidateRect(hWnd, NULL, FALSE);
-            }
-            return;
-        }
-
         for (int i = 0; i < g_App.UsbCount; i++) {
             if (PtInRect(&g_App.UsbList[i].OpenBtnRect, pt)) {
                 // Mở trực tiếp thư mục gốc USB trong Windows File Explorer
@@ -1846,7 +1801,8 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
                 return;
             }
             BOOL enable = !g_App.MasterDlpEnabled;
-            if (!SendDlpPolicyToDriver(enable, g_App.BlockFileOpen)) {
+            g_App.BlockFileOpen = FALSE;
+            if (!SendDlpPolicyToDriver(enable, FALSE)) {
                 MessageBoxW(hWnd, L"Không gửi được chính sách tới driver. Kiểm tra kết nối rồi thử lại.", L"Không cập nhật được", MB_ICONERROR);
                 return;
             }

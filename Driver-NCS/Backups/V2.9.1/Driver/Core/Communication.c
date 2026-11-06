@@ -183,10 +183,10 @@ DlpPortMessageNotify(
 
             InterlockedIncrement(&g_DlpData.PolicyGeneration);
             InterlockedExchange(&g_DlpData.EnableDlpBlocking, localCmd.EnableDlpBlocking ? TRUE : FALSE);
-            InterlockedExchange(&g_DlpData.BlockFileOpen, localCmd.BlockFileOpen ? TRUE : FALSE);
+            InterlockedExchange(&g_DlpData.BlockFileOpen, FALSE); // Total Lockdown da duoc loai bo; luon giu FALSE (Che do Chong ghi / Read-Only)
 
-            DbgPrint("[DLP] Cap nhat policy (Serialized PASSIVE): EnableDlpBlocking = %d, BlockFileOpen = %d (Gen: %d)\n",
-                localCmd.EnableDlpBlocking, localCmd.BlockFileOpen, g_DlpData.PolicyGeneration);
+            DbgPrint("[DLP] Cap nhat policy (Serialized PASSIVE): EnableDlpBlocking = %d, WriteProtectOnly = 1 (Gen: %d)\n",
+                localCmd.EnableDlpBlocking, g_DlpData.PolicyGeneration);
 
             // Đồng bộ trạng thái ProtectionEnabled tới toàn bộ USB Volume Contexts
             {

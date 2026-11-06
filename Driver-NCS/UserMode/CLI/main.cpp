@@ -201,9 +201,9 @@ int main(int argc, char* argv[]) {
 
     // Ho tro chay lenh truc tiep tu command-line:
     // DlpCli.exe status E:
-    // DlpCli.exe set 1 (Lockdown)
-    // DlpCli.exe set 2 (Read-Only)
-    // DlpCli.exe set 3 (Off)
+    // DlpCli.exe set 1 (Read-Only ON)
+    // DlpCli.exe set 2 (Protection OFF)
+    // DlpCli.exe on / DlpCli.exe off
     if (argc >= 2) {
         if (_stricmp(argv[1], "querystatus") == 0 || _stricmp(argv[1], "status") == 0) {
             std::string targetDrive = (argc >= 3) ? argv[2] : "E:";
@@ -213,14 +213,15 @@ int main(int argc, char* argv[]) {
         }
         else if (_stricmp(argv[1], "set") == 0 || _stricmp(argv[1], "mode") == 0 ||
                  _stricmp(argv[1], "lockdown") == 0 || _stricmp(argv[1], "readonly") == 0 ||
-                 _stricmp(argv[1], "off") == 0) {
+                 _stricmp(argv[1], "on") == 0 || _stricmp(argv[1], "off") == 0) {
             int mode = 1;
             if (_stricmp(argv[1], "lockdown") == 0) {
+                std::cout << "[i] Total Lockdown da duoc loai bo; he thong tu dong chuyen sang Che do Chong ghi USB (Read-Only).\n";
                 mode = 1;
-            } else if (_stricmp(argv[1], "readonly") == 0) {
-                mode = 2;
+            } else if (_stricmp(argv[1], "readonly") == 0 || _stricmp(argv[1], "on") == 0) {
+                mode = 1;
             } else if (_stricmp(argv[1], "off") == 0) {
-                mode = 3;
+                mode = 2;
             } else if (argc >= 3) {
                 mode = atoi(argv[2]);
             }
@@ -228,9 +229,6 @@ int main(int argc, char* argv[]) {
             DLP_COMMAND_MSG cmd = { 0 };
             cmd.Command = DlpCmdSetPolicy;
             if (mode == 1) {
-                cmd.EnableDlpBlocking = TRUE;
-                cmd.BlockFileOpen = TRUE;
-            } else if (mode == 2) {
                 cmd.EnableDlpBlocking = TRUE;
                 cmd.BlockFileOpen = FALSE;
             } else {
@@ -243,9 +241,7 @@ int main(int argc, char* argv[]) {
             hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply), &bytesReturned);
             if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
                 if (mode == 1) {
-                    std::cout << "[+] Da BAT bao ve: KHOA MO FILE HOAN TOAN (Lockdown)!\n";
-                } else if (mode == 2) {
-                    std::cout << "[+] Da BAT bao ve: CHE DO CHI DOC (Read-Only)!\n";
+                    std::cout << "[+] Da BAT bao ve: CHE DO CHONG GHI USB (Read-Only - Cho doc, chan sua/luu/xoa/file tam)!\n";
                 } else {
                     std::cout << "[+] Da TAT bao ve DLP!\n";
                 }
@@ -262,12 +258,11 @@ int main(int argc, char* argv[]) {
     int choice = 0;
     while (g_bRunning) {
         std::cout << "\n================= MENU DIEU KHIEN DLP USB =================\n";
-        std::cout << "1. Bat bao ve: KHOA MO FILE (Lockdown - Chan mo file 0xC0000022)\n";
-        std::cout << "2. Bat bao ve: CHE DO CHI DOC (Read-Only - Cho mo file xem, chan sua 0xC00000A2)\n";
-        std::cout << "3. Tat bao ve DLP\n";
-        std::cout << "4. Dang ky o dia USB thu cong (QueryDosDevice)\n";
-        std::cout << "5. Truy van trang thai Volume trong Kernel (DlpCmdQueryVolumeStatus)\n";
-        std::cout << "6. Thoat\n";
+        std::cout << "1. Bat bao ve: CHE DO CHONG GHI USB (Read-Only - Cho doc, chan sua/luu/xoa/file tam 0xC00000A2)\n";
+        std::cout << "2. Tat bao ve DLP\n";
+        std::cout << "3. Dang ky o dia USB thu cong (QueryDosDevice)\n";
+        std::cout << "4. Truy van trang thai Volume trong Kernel (DlpCmdQueryVolumeStatus)\n";
+        std::cout << "5. Thoat\n";
         std::cout << "Lua chon cua ban: ";
         if (!(std::cin >> choice)) {
             std::cin.clear();
@@ -275,26 +270,22 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        if (choice == 1 || choice == 2) {
+        if (choice == 1) {
             DLP_COMMAND_MSG cmd = { 0 };
             cmd.Command = DlpCmdSetPolicy;
             cmd.EnableDlpBlocking = TRUE;
-            cmd.BlockFileOpen = (choice == 1) ? TRUE : FALSE;
+            cmd.BlockFileOpen = FALSE;
 
             DLP_COMMAND_REPLY reply = { 0 };
             DWORD bytesReturned = 0;
 
             hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply), &bytesReturned);
             if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
-                if (choice == 1) {
-                    std::cout << "[+] Da BAT bao ve: KHOA MO FILE HOAN TOAN (Lockdown)!\n";
-                } else {
-                    std::cout << "[+] Da BAT bao ve: CHE DO CHI DOC (Read-Only)!\n";
-                }
+                std::cout << "[+] Da BAT bao ve: CHE DO CHONG GHI USB (Read-Only)!\n";
             } else {
                 std::cout << "[-] Gui chinh sach that bai. Error: 0x" << std::hex << hr << "\n";
             }
-        } else if (choice == 3) {
+        } else if (choice == 2) {
             DLP_COMMAND_MSG cmd = { 0 };
             cmd.Command = DlpCmdSetPolicy;
             cmd.EnableDlpBlocking = FALSE;
@@ -309,7 +300,7 @@ int main(int argc, char* argv[]) {
             } else {
                 std::cout << "[-] Gui chinh sach that bai. Error: 0x" << std::hex << hr << "\n";
             }
-        } else if (choice == 4) {
+        } else if (choice == 3) {
             std::string drive;
             std::cout << "Nhap chu cai o dia USB (vi du E:): ";
             std::cin >> drive;
@@ -334,12 +325,12 @@ int main(int argc, char* argv[]) {
                     std::cout << "[-] Khong tim thay thiet bi cho o dia da nhap.\n";
                 }
             }
-        } else if (choice == 5) {
+        } else if (choice == 4) {
             std::string drive;
             std::cout << "Nhap chu cai o dia can kiem tra trang thai (vi du E:): ";
             std::cin >> drive;
             PrintVolumeStatus(drive);
-        } else if (choice == 6) {
+        } else if (choice == 5) {
             g_bRunning = FALSE;
             break;
         }

@@ -163,32 +163,14 @@ DlpPreCreate(
         return DlpDeny(Data, FltObjects);
     }
 
-    blockFileOpen = (InterlockedCompareExchange(&g_DlpData.BlockFileOpen, 0, 0) != 0);
-    if (!blockFileOpen) {
-        // Read-only: read-only opens also work for files and directories.
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    // Optional legacy lockdown mode: don't block directory browsing.
-    if ((options & FILE_DIRECTORY_FILE) != 0) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-    if ((options & FILE_NON_DIRECTORY_FILE) != 0) {
-        DlpNotifyDeniedBestEffort(Data, STATUS_ACCESS_DENIED);
-        PUSB_VOLUME_CONTEXT ctx = NULL;
-        if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
-            InterlockedIncrement(&ctx->DeniedOpens);
-            FltReleaseContext(ctx);
-        }
-        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-        Data->IoStatus.Information = 0;
-        return FLT_PREOP_COMPLETE;
-    }
-
-    // Unspecified object type: determine in PostCreate, never delete/rollback.
-    // Với IRP_MJ_CREATE, Filter Manager bảo đảm PostCreate luôn chạy ở PASSIVE_LEVEL,
-    // do đó dùng FLT_PREOP_SUCCESS_WITH_CALLBACK theo chuẩn Microsoft Learn để tối ưu hiệu năng.
-    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+    //
+    // Chế độ Chống ghi USB (Write-Protection / Read-Only):
+    // Cho phép mọi thao tác mở chỉ đọc (FILE_OPEN và không yêu cầu quyền ghi) đối với cả file và thư mục.
+    // Các ứng dụng (Word, VS Code, Notepad...) đọc dữ liệu bình thường từ USB.
+    // Tuyệt đối không can thiệp, không cần callback PostCreate.
+    //
+    UNREFERENCED_PARAMETER(blockFileOpen);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
 FLT_POSTOP_CALLBACK_STATUS
