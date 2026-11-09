@@ -359,6 +359,17 @@ DlpIsInternalStorageDriver(
     UNICODE_STRING storNvme = RTL_CONSTANT_STRING(L"\\Driver\\stornvme");
     UNICODE_STRING nvme = RTL_CONSTANT_STRING(L"\\Driver\\nvme");
     UNICODE_STRING spacePort = RTL_CONSTANT_STRING(L"\\Driver\\spaceport");
+    UNICODE_STRING atapi = RTL_CONSTANT_STRING(L"\\Driver\\atapi");
+    UNICODE_STRING intelide = RTL_CONSTANT_STRING(L"\\Driver\\intelide");
+    UNICODE_STRING pciide = RTL_CONSTANT_STRING(L"\\Driver\\pciide");
+    UNICODE_STRING vstor = RTL_CONSTANT_STRING(L"\\Driver\\vstor");       // VMware Storage
+    UNICODE_STRING pvscsi = RTL_CONSTANT_STRING(L"\\Driver\\pvscsi");     // VMware PVSCSI
+    UNICODE_STRING lsiSas = RTL_CONSTANT_STRING(L"\\Driver\\LSI_SAS");    // LSI SAS / VMware
+    UNICODE_STRING storVsc = RTL_CONSTANT_STRING(L"\\Driver\\storvsc");   // Hyper-V Storage
+    UNICODE_STRING iaStorA = RTL_CONSTANT_STRING(L"\\Driver\\iaStorA");   // Intel RST / RAID
+    UNICODE_STRING iaStorAvc = RTL_CONSTANT_STRING(L"\\Driver\\iaStorAVC");
+    UNICODE_STRING megasas = RTL_CONSTANT_STRING(L"\\Driver\\megasas");   // MegaRAID
+    UNICODE_STRING amdSata = RTL_CONSTANT_STRING(L"\\Driver\\amdsata");   // AMD SATA
 
     if (DriverObject == NULL || DriverObject->DriverName.Buffer == NULL) {
         return FALSE;
@@ -367,7 +378,18 @@ DlpIsInternalStorageDriver(
     return RtlEqualUnicodeString(&DriverObject->DriverName, &storAhci, TRUE) ||
            RtlEqualUnicodeString(&DriverObject->DriverName, &storNvme, TRUE) ||
            RtlEqualUnicodeString(&DriverObject->DriverName, &nvme, TRUE) ||
-           RtlEqualUnicodeString(&DriverObject->DriverName, &spacePort, TRUE);
+           RtlEqualUnicodeString(&DriverObject->DriverName, &spacePort, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &atapi, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &intelide, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &pciide, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &vstor, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &pvscsi, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &lsiSas, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &storVsc, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &iaStorA, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &iaStorAvc, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &megasas, TRUE) ||
+           RtlEqualUnicodeString(&DriverObject->DriverName, &amdSata, TRUE);
 }
 
 //

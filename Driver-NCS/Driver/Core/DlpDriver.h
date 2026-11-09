@@ -95,6 +95,7 @@ typedef struct _DLP_GLOBAL_DATA {
     volatile LONG DeniedUsbExecutions;
     volatile LONG ExecutionVolumeLookupFailures; // Số lần không lấy được volume từ FileObject
     volatile LONG ExecutionUnknownVolumeCount;    // Số lần volume chưa được xác định loại
+    volatile LONG BlockUnknownVolumesOnExec;     // 0 = Permissive (cho phép Unknown), 1 = Strict (chặn Unknown)
     BOOLEAN ProcessNotifyRegistered;
 
     volatile LONG PolicyGeneration;  // Bộ đếm thế hệ chính sách (Generation Counter) để phát hiện race condition khi hot-plug

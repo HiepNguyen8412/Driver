@@ -90,7 +90,7 @@ CONST FLT_CONTEXT_REGISTRATION Contexts[] = {
 CONST FLT_REGISTRATION FilterRegistration = {
     sizeof(FLT_REGISTRATION),           // Size
     FLT_REGISTRATION_VERSION,           // Version
-    0,                                  // Flags
+    FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP, // Flags - Chặn service-stop unload
     Contexts,                           // Contexts
     Callbacks,                          // Operation callbacks
     DlpFilterUnload,                    // FilterUnload
@@ -131,6 +131,7 @@ DriverEntry(
     InterlockedExchange(&g_DlpData.DeniedUsbExecutions, 0);
     InterlockedExchange(&g_DlpData.ExecutionVolumeLookupFailures, 0);
     InterlockedExchange(&g_DlpData.ExecutionUnknownVolumeCount, 0);
+    InterlockedExchange(&g_DlpData.BlockUnknownVolumesOnExec, FALSE); // Mặc định Permissive để chống chặn nhầm
     g_DlpData.ProcessNotifyRegistered = FALSE;
     ExInitializeFastMutex(&g_DlpData.VolumeListLock);
     KeInitializeMutex(&g_DlpData.PolicyMutex, 0);

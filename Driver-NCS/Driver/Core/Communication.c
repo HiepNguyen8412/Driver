@@ -190,8 +190,14 @@ DlpPortMessageNotify(
                 localCmd.EnableDlpBlocking ? TRUE : FALSE
             );
 
-            DbgPrint("[DLP/EXEC] Cap nhat policy: EnableUsbExecutionBlock = %d\n",
-                g_DlpData.EnableUsbExecutionBlock);
+            // Cho phép cấu hình kiểm soát volume chưa xác minh nếu có yêu cầu (Strict Mode)
+            InterlockedExchange(
+                &g_DlpData.BlockUnknownVolumesOnExec,
+                localCmd.BlockFileOpen ? TRUE : FALSE
+            );
+
+            DbgPrint("[DLP/EXEC] Cap nhat policy: EnableUsbExecutionBlock = %d, BlockUnknown = %d\n",
+                g_DlpData.EnableUsbExecutionBlock, g_DlpData.BlockUnknownVolumesOnExec);
         }
 
         execReply.Status = STATUS_SUCCESS;
