@@ -10,6 +10,9 @@
     <Filter Include="Features\DataLeak">
       <UniqueIdentifier>{8E41214B-6785-4CFE-B992-037D68949A14}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Features\ExecutionControl">
+      <UniqueIdentifier>{8E41214B-6785-4CFE-B992-037D68949A16}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Driver Files">
       <UniqueIdentifier>{8E41214B-6785-4CFE-B992-037D68949A15}</UniqueIdentifier>
     </Filter>
@@ -26,6 +29,9 @@
     </ClCompile>
     <ClCompile Include="Features\DataLeak\FileFilter.c">
       <Filter>Features\DataLeak</Filter>
+    </ClCompile>
+    <ClCompile Include="Features\ExecutionControl\ExecutionControl.c">
+      <Filter>Features\ExecutionControl</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

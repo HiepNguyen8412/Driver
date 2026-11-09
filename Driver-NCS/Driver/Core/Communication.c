@@ -168,6 +168,61 @@ DlpPortMessageNotify(
     // Bảo đảm ký tự kết thúc null trong giới hạn mảng VolumeDeviceName
     localCmd.VolumeDeviceName[(sizeof(localCmd.VolumeDeviceName) / sizeof(WCHAR)) - 1] = L'\0';
 
+    //
+    // Feature 2: USB Binary Execution Policy Command Handling
+    // Xử lý độc lập với Feature 1 (DLP Read-Only).
+    //
+    if (localCmd.Command == DlpCmdSetExecutionPolicy ||
+        localCmd.Command == DlpCmdQueryExecutionPolicy)
+    {
+        DLP_EXECUTION_POLICY_REPLY execReply = { 0 };
+
+        if (OutputBuffer == NULL ||
+            OutputBufferSize < sizeof(execReply))
+        {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        if (localCmd.Command == DlpCmdSetExecutionPolicy)
+        {
+            InterlockedExchange(
+                &g_DlpData.EnableUsbExecutionBlock,
+                localCmd.EnableDlpBlocking ? TRUE : FALSE
+            );
+
+            DbgPrint("[DLP/EXEC] Cap nhat policy: EnableUsbExecutionBlock = %d\n",
+                g_DlpData.EnableUsbExecutionBlock);
+        }
+
+        execReply.Status = STATUS_SUCCESS;
+
+        execReply.Enabled =
+            (InterlockedCompareExchange(
+                &g_DlpData.EnableUsbExecutionBlock,
+                0, 0) != 0);
+
+        execReply.DeniedProcessCount =
+            InterlockedCompareExchange(
+                &g_DlpData.DeniedUsbExecutions,
+                0, 0
+            );
+
+        __try {
+            RtlCopyMemory(
+                OutputBuffer,
+                &execReply,
+                sizeof(execReply)
+            );
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            return GetExceptionCode();
+        }
+
+        *ReturnOutputBufferLength = sizeof(execReply);
+
+        return STATUS_SUCCESS;
+    }
+
     DLP_COMMAND_REPLY localReply = { 0 };
     BOOLEAN hasReply = FALSE;
 

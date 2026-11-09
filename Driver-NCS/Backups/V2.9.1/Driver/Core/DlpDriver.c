@@ -127,6 +127,9 @@ DriverEntry(
     RtlZeroMemory(&g_DlpData, sizeof(DLP_GLOBAL_DATA));
     InterlockedExchange(&g_DlpData.EnableDlpBlocking, TRUE);      // Mặc định bật bảo vệ.
     InterlockedExchange(&g_DlpData.BlockFileOpen, FALSE);         // Read-only by default; allow read opens
+    InterlockedExchange(&g_DlpData.EnableUsbExecutionBlock, FALSE); // Feature 2: Mac dinh OFF trong giai doan kiem thu VM
+    InterlockedExchange(&g_DlpData.DeniedUsbExecutions, 0);
+    g_DlpData.ProcessNotifyRegistered = FALSE;
     ExInitializeFastMutex(&g_DlpData.VolumeListLock);
     KeInitializeMutex(&g_DlpData.PolicyMutex, 0);
 
@@ -193,6 +196,32 @@ DriverEntry(
         return status;
     }
 
+    //
+    // 4. Dang ky Process Creation Callback sau khi Minifilter da khoi dong thanh cong.
+    //
+    status = PsSetCreateProcessNotifyRoutineEx(
+        DlpProcessCreateNotifyEx,
+        FALSE
+    );
+
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("[DLP/EXEC] Register callback failed: 0x%08X\n", (ULONG)status);
+
+        // Don dep nhung resource da khoi tao.
+        if (g_DlpData.ServerPort != NULL) {
+            FltCloseCommunicationPort(g_DlpData.ServerPort);
+            g_DlpData.ServerPort = NULL;
+        }
+
+        FltUnregisterFilter(g_DlpData.FilterHandle);
+        g_DlpData.FilterHandle = NULL;
+
+        return status;
+    }
+
+    g_DlpData.ProcessNotifyRegistered = TRUE;
+    DbgPrint("[DLP/EXEC] Process callback registered.\n");
+
     DbgPrint("[DLP] USB DLP Minifilter Driver da san sang va dang loc I/O!\n");
     return STATUS_SUCCESS;
 }
@@ -208,6 +237,22 @@ DlpFilterUnload(
     UNREFERENCED_PARAMETER(Flags);
 
     DbgPrint("[DLP] Dang go bo USB DLP Minifilter Driver...\n");
+
+    // 0. Huy Process Creation Callback truoc khi don dep cac tai nguyen khac
+    if (g_DlpData.ProcessNotifyRegistered) {
+        NTSTATUS removeStatus = PsSetCreateProcessNotifyRoutineEx(
+            DlpProcessCreateNotifyEx,
+            TRUE
+        );
+
+        if (!NT_SUCCESS(removeStatus)) {
+            DbgPrint("[DLP/EXEC] Remove callback failed: 0x%08X\n", (ULONG)removeStatus);
+            // Khong duoc tiep tuc giai phong code ma callback van co the su dung.
+            return removeStatus;
+        }
+
+        g_DlpData.ProcessNotifyRegistered = FALSE;
+    }
 
     // 1. Đóng kết nối ClientPort nếu còn mở (giải phóng ngay lập tức kết nối tới GUI/CLI)
     PFLT_PORT client = (PFLT_PORT)InterlockedExchangePointer((PVOID*)&g_DlpData.ClientPort, NULL);

@@ -46,7 +46,9 @@ typedef struct _DLP_NOTIFICATION_MSG {
 typedef enum _DLP_COMMAND_TYPE {
     DlpCmdSetPolicy = 3,            // Cập nhật cấu hình bảo vệ (Bật/Tắt, Chế độ mở file)
     DlpCmdRegisterUsbVolume = 4,    // Đăng ký Volume USB từ UserMode xuống Kernel
-    DlpCmdQueryVolumeStatus = 5     // Truy vấn trạng thái chi tiết của Volume trong Kernel
+    DlpCmdQueryVolumeStatus = 5,    // Truy vấn trạng thái chi tiết của Volume trong Kernel
+    DlpCmdSetExecutionPolicy = 6,   // Feature 2: Bật/Tắt chính sách chặn thực thi USB
+    DlpCmdQueryExecutionPolicy = 7  // Feature 2: Truy vấn trạng thái chính sách chặn thực thi USB
 } DLP_COMMAND_TYPE;
 
 //
@@ -87,6 +89,16 @@ typedef struct _DLP_COMMAND_REPLY {
     DLP_VOLUME_STATUS_INFO VolumeStatus; // Trả về thông tin chi tiết khi gọi DlpCmdQueryVolumeStatus
 } DLP_COMMAND_REPLY, *PDLP_COMMAND_REPLY;
 
+//
+// Cấu trúc phản hồi chính sách thực thi cho Feature 2
+//
+typedef struct _DLP_EXECUTION_POLICY_REPLY {
+    NTSTATUS Status;
+    BOOLEAN Enabled;
+    UCHAR Reserved[3];
+    LONG DeniedProcessCount;
+} DLP_EXECUTION_POLICY_REPLY, *PDLP_EXECUTION_POLICY_REPLY;
+
 #ifndef FIELD_OFFSET
 #define FIELD_OFFSET(type, field) ((LONG)(LONG_PTR)&(((type *)0)->field))
 #endif
@@ -105,5 +117,6 @@ C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, ProtectionEnabled) == 136);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, PolicyGeneration) == 140);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, DeniedOpens) == 160);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, DeniedReads) == 164);
+C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY) == 12);
 
 #endif // _DLP_COMMON_H_

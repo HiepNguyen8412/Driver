@@ -86,9 +86,15 @@ typedef struct _DLP_GLOBAL_DATA {
     PFLT_PORT ServerPort;
     PFLT_PORT ClientPort;
     
-    // Cấu hình tính năng
+    // Feature 1: DLP Read-Only
     volatile LONG EnableDlpBlocking; // Đọc/ghi bằng Interlocked để đồng bộ giữa callback và control port.
     volatile LONG BlockFileOpen;     // 1 = Chặn mở file hoàn toàn; 0 = Chế độ chỉ đọc (Read-Only)
+
+    // Feature 2: USB Execution Protection
+    volatile LONG EnableUsbExecutionBlock;
+    volatile LONG DeniedUsbExecutions;
+    BOOLEAN ProcessNotifyRegistered;
+
     volatile LONG PolicyGeneration;  // Bộ đếm thế hệ chính sách (Generation Counter) để phát hiện race condition khi hot-plug
     KMUTEX PolicyMutex;              // Kernel Mutex tuần tự hóa toàn bộ tiến trình cập nhật policy ở PASSIVE_LEVEL (không nâng IRQL lên APC_LEVEL)
 
@@ -126,6 +132,16 @@ VOID
 DlpContextCleanup(
     _In_ PFLT_CONTEXT Context,
     _In_ FLT_CONTEXT_TYPE ContextType
+);
+
+//
+// Callback prototype cho Process Creation Notification (Features/ExecutionControl)
+//
+VOID
+DlpProcessCreateNotifyEx(
+    _Inout_ PEPROCESS Process,
+    _In_ HANDLE ProcessId,
+    _Inout_opt_ PPS_CREATE_NOTIFY_INFO CreateInfo
 );
 
 //

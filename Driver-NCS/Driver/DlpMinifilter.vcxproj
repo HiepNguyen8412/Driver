@@ -69,7 +69,7 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <WarningLevel>Level3</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
@@ -84,7 +84,7 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <WarningLevel>Level3</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
@@ -112,6 +112,7 @@
     <ClCompile Include="Core\DlpDriver.c" />
     <ClCompile Include="Core\VolumeContext.c" />
     <ClCompile Include="Features\DataLeak\FileFilter.c" />
+    <ClCompile Include="Features\ExecutionControl\ExecutionControl.c" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="DlpMinifilter.inf" />
