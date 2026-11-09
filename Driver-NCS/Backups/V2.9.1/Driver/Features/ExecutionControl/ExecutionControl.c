@@ -1,6 +1,35 @@
 #include "DlpDriver.h"
 
 //
+// Kiểm tra chuỗi UNICODE_STRING có chứa chuỗi con không phân biệt hoa thường
+//
+static BOOLEAN
+DlpUnicodeStringContainsIgnoreCase(
+    _In_ PCUNICODE_STRING Source,
+    _In_ PCWSTR Substring
+)
+{
+    if (Source == NULL || Source->Buffer == NULL || Substring == NULL) {
+        return FALSE;
+    }
+
+    SIZE_T subLen = wcslen(Substring);
+    SIZE_T srcLen = Source->Length / sizeof(WCHAR);
+
+    if (srcLen < subLen) {
+        return FALSE;
+    }
+
+    for (SIZE_T i = 0; i <= srcLen - subLen; i++) {
+        if (_wcsnicmp(&Source->Buffer[i], Substring, subLen) == 0) {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+//
 // Feature 2: USB Binary Execution Protection
 //
 // Chặn tạo tiến trình có executable image nằm trên USB.
@@ -116,7 +145,36 @@ DlpProcessCreateNotifyEx(
     InterlockedIncrement(&g_DlpData.ExecutionUnknownVolumeCount);
 
     if (InterlockedCompareExchange(&g_DlpData.BlockUnknownVolumesOnExec, 0, 0) != 0) {
-        // Chế độ nghiêm ngặt (Strict / Zero-Trust): Chặn cả volume chưa xác minh
+        //
+        // ĐIỀU KIỆN AN TOÀN KHI BẬT STRICT MODE (Strict Mode Safety Guardrails):
+        // Tuyệt đối không cho phép Strict Mode chặn các tiến trình hoặc tệp hệ thống cốt lõi!
+        //
+        BOOLEAN isCriticalSystem = FALSE;
+
+        // 1. Miễn trừ tiến trình hệ thống cốt lõi (PID 4 = System)
+        if (ProcessId == (HANDLE)4) {
+            isCriticalSystem = TRUE;
+        }
+
+        // 2. Miễn trừ các executable image nằm trong thư mục Windows (\Windows\... hoặc \SystemRoot\...)
+        if (CreateInfo->ImageFileName != NULL && CreateInfo->ImageFileName->Buffer != NULL) {
+            if (DlpUnicodeStringContainsIgnoreCase(CreateInfo->ImageFileName, L"\\Windows\\") ||
+                DlpUnicodeStringContainsIgnoreCase(CreateInfo->ImageFileName, L"\\SystemRoot\\")) {
+                isCriticalSystem = TRUE;
+            }
+        }
+
+        if (isCriticalSystem) {
+            DbgPrintEx(
+                DPFLTR_IHVDRIVER_ID,
+                DPFLTR_WARNING_LEVEL,
+                "[DLP/EXEC] Strict Mode Guardrail: Allowed critical system process on unverified volume: PID=%p\n",
+                ProcessId
+            );
+            return;
+        }
+
+        // Chế độ nghiêm ngặt (Strict / Zero-Trust): Chặn volume chưa xác minh
         CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
         InterlockedIncrement(&g_DlpData.DeniedUsbExecutions);
 

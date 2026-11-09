@@ -190,14 +190,17 @@ DlpPortMessageNotify(
                 localCmd.EnableDlpBlocking ? TRUE : FALSE
             );
 
-            // Cho phép cấu hình kiểm soát volume chưa xác minh nếu có yêu cầu (Strict Mode)
+            // Điều kiện an toàn khi bật Strict: Chỉ cho phép bật Strict Mode khi
+            // System Volume đã được xác minh để tránh nguy cơ làm tê liệt hệ điều hành
+            BOOLEAN allowStrict = localCmd.BlockFileOpen && g_DlpData.SystemVolumeVerified;
+
             InterlockedExchange(
                 &g_DlpData.BlockUnknownVolumesOnExec,
-                localCmd.BlockFileOpen ? TRUE : FALSE
+                allowStrict ? TRUE : FALSE
             );
 
-            DbgPrint("[DLP/EXEC] Cap nhat policy: EnableUsbExecutionBlock = %d, BlockUnknown = %d\n",
-                g_DlpData.EnableUsbExecutionBlock, g_DlpData.BlockUnknownVolumesOnExec);
+            DbgPrint("[DLP/EXEC] Cap nhat policy: EnableUsbExecutionBlock = %d, BlockUnknown = %d (SystemVerified = %d)\n",
+                g_DlpData.EnableUsbExecutionBlock, g_DlpData.BlockUnknownVolumesOnExec, g_DlpData.SystemVolumeVerified);
         }
 
         execReply.Status = STATUS_SUCCESS;

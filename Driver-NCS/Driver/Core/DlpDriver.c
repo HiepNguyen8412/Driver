@@ -104,6 +104,70 @@ CONST FLT_REGISTRATION FilterRegistration = {
 };
 
 //
+// Xác định tên Volume hệ thống (\SystemRoot, thường là C:) từ Symbolic Link của Windows Kernel
+// Đảm bảo nhận diện 100% ổ hệ thống là DlpVolumeInternal trên mọi môi trường (Physical, VM, Cloud)
+//
+NTSTATUS
+DlpInitSystemVolumeInfo(VOID)
+{
+    UNICODE_STRING linkName = RTL_CONSTANT_STRING(L"\\SystemRoot");
+    OBJECT_ATTRIBUTES objAttr;
+    HANDLE linkHandle = NULL;
+    NTSTATUS status;
+
+    g_DlpData.SystemVolumeVerified = FALSE;
+    g_DlpData.SystemVolumeName[0] = L'\0';
+
+    InitializeObjectAttributes(
+        &objAttr,
+        &linkName,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        NULL,
+        NULL
+    );
+
+    status = ZwOpenSymbolicLinkObject(&linkHandle, GENERIC_READ, &objAttr);
+    if (NT_SUCCESS(status)) {
+        WCHAR targetBuffer[260] = { 0 };
+        UNICODE_STRING targetString;
+        targetString.Buffer = targetBuffer;
+        targetString.Length = 0;
+        targetString.MaximumLength = sizeof(targetBuffer);
+
+        status = ZwQuerySymbolicLinkObject(linkHandle, &targetString, NULL);
+        if (NT_SUCCESS(status) && targetString.Length > 0) {
+            // targetString ví dụ: "\Device\HarddiskVolume3\Windows"
+            // Trích xuất phần Volume prefix trước dấu gạch chéo thứ 3: "\Device\HarddiskVolume3"
+            USHORT slashCount = 0;
+            USHORT volChars = 0;
+            USHORT totalChars = targetString.Length / sizeof(WCHAR);
+
+            for (USHORT i = 0; i < totalChars; i++) {
+                if (targetString.Buffer[i] == L'\\') {
+                    slashCount++;
+                    if (slashCount == 3) {
+                        volChars = i;
+                        break;
+                    }
+                }
+            }
+
+            if (volChars > 0 && volChars < 64) {
+                RtlCopyMemory(g_DlpData.SystemVolumeName, targetString.Buffer, volChars * sizeof(WCHAR));
+                g_DlpData.SystemVolumeName[volChars] = L'\0';
+                g_DlpData.SystemVolumeVerified = TRUE;
+
+                DbgPrint("[DLP] Phat hien System Volume thanh cong: %ws (Xac minh o he thong 100%% noi bo)\n",
+                    g_DlpData.SystemVolumeName);
+            }
+        }
+        ZwClose(linkHandle);
+    }
+
+    return status;
+}
+
+//
 // Điểm khởi đầu chính của Minifilter Driver (DriverEntry)
 //
 NTSTATUS
@@ -135,6 +199,9 @@ DriverEntry(
     g_DlpData.ProcessNotifyRegistered = FALSE;
     ExInitializeFastMutex(&g_DlpData.VolumeListLock);
     KeInitializeMutex(&g_DlpData.PolicyMutex, 0);
+
+    // Xác định tên Volume hệ thống (\SystemRoot, C:) ngay khi khởi tạo
+    DlpInitSystemVolumeInfo();
 
     //
     // 1. Đăng ký Minifilter với Filter Manager

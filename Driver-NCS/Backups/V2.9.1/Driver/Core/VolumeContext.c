@@ -769,8 +769,8 @@ DlpClassifyVolume(
             if (NT_SUCCESS(DlpQueryStorageBusType(diskDeviceObject, &busType))) {
                 if (busType == BusTypeUsb) {
                     volType = DlpVolumeUsb;
-                } else if (busType == BusTypeSata || busType == BusTypeNvme ||
-                           busType == BusTypeSas || busType == BusTypeRAID) {
+                } else if (busType != BusTypeUnknown) {
+                    // Mọi BusType phần cứng không phải USB (SATA, NVMe, SAS, RAID, SCSI, Virtual, Spaces...) đều là Ổ nội bộ
                     volType = DlpVolumeInternal;
                 }
             }
@@ -858,14 +858,14 @@ DlpAsyncClassifyWorker(
         STORAGE_BUS_TYPE busType = BusTypeUnknown;
         NTSTATUS status = DlpQueryStorageBusType(asyncCtx->DiskDeviceObject, &busType);
 
-        if (NT_SUCCESS(status) &&
-            (busType == BusTypeUsb || busType == BusTypeSata || busType == BusTypeNvme || busType == BusTypeSas || busType == BusTypeRAID)) {
+        if (NT_SUCCESS(status) && busType != BusTypeUnknown) {
 
             KeWaitForSingleObject(&g_DlpData.PolicyMutex, Executive, KernelMode, FALSE, NULL);
 
             LONG generation = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
             BOOLEAN masterEnabled = (InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0) != 0);
 
+            // Mọi BusType phần cứng không phải USB đều là Internal
             DLP_VOLUME_TYPE newType = (busType == BusTypeUsb) ? DlpVolumeUsb : DlpVolumeInternal;
 
             DlpCommitClassifiedTypeLocked(volCtx, newType, generation, masterEnabled);
@@ -1022,11 +1022,6 @@ DlpInstanceSetup(
     LONG globalEnable = 0;
 
     //
-    // Phân loại VolumeType trong Kernel (100% Non-blocking, 0ms, không IRP, không chờ I/O)
-    //
-    volType = DlpClassifyVolumeNonBlocking(FltObjects->Volume);
-
-    //
     // Cấp phát Volume Context để lưu trạng thái
     //
     status = FltAllocateContext(
@@ -1059,6 +1054,31 @@ DlpInstanceSetup(
         }
         RtlCopyMemory(volContext->VolumeName, volProp->RealDeviceName.Buffer, charsToCopy * sizeof(WCHAR));
         volContext->VolumeName[charsToCopy] = L'\0';
+    }
+
+    //
+    // Phân loại an toàn tuyệt đối trong InstanceSetupCallback:
+    // TUYỆT ĐỐI KHÔNG gọi FltGetDiskDeviceObject() tại đây theo chuẩn WDK
+    // (vì storage stack có thể chưa khởi tạo xong, dễ gây deadlock/BSOD).
+    // Thay vào đó, phân loại an toàn dựa trên System Volume Name và thuộc tính thiết bị:
+    //
+    if (g_DlpData.SystemVolumeVerified &&
+        volContext->VolumeName[0] != L'\0' &&
+        _wcsicmp(volContext->VolumeName, g_DlpData.SystemVolumeName) == 0) {
+        // 1. Khớp chính xác với System Volume (\SystemRoot, C:) -> Xác minh 100% Ổ nội bộ
+        volType = DlpVolumeInternal;
+    } else if (volProp->DeviceType == FILE_DEVICE_CD_ROM ||
+               volProp->DeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM) {
+        // 2. Thiết bị CD-ROM hoặc Network File System -> Ổ nội bộ / mạng
+        volType = DlpVolumeInternal;
+    } else if (DlpIsVolumeNameProtected(volContext->VolumeName)) {
+        // 3. Khớp tên thiết bị USB đã được đăng ký từ UserMode
+        volType = DlpVolumeUsb;
+    } else {
+        // 4. Mặc định giữ an toàn DlpVolumeUnknown (Unverified).
+        // Quá trình phân loại phần cứng (FltGetDiskDeviceObject / IOCTL) sẽ được thực hiện
+        // hợp lệ tại I/O callback đầu tiên (DlpPreCreate).
+        volType = DlpVolumeUnknown;
     }
 
     //

@@ -105,9 +105,16 @@ typedef struct _DLP_GLOBAL_DATA {
     WCHAR ProtectedVolumes[DLP_MAX_PROTECTED_VOLUMES][64];
     ULONG ProtectedVolumeCount;
     FAST_MUTEX VolumeListLock;
+
+    // Thông tin xác minh System Root Volume (\SystemRoot, C:\) để bảo vệ tuyệt đối ổ hệ thống
+    WCHAR SystemVolumeName[64];
+    BOOLEAN SystemVolumeVerified;
 } DLP_GLOBAL_DATA, *PDLP_GLOBAL_DATA;
 
 extern DLP_GLOBAL_DATA g_DlpData;
+
+NTSTATUS
+DlpInitSystemVolumeInfo(VOID);
 
 //
 // Callback prototypes cho Filter Manager
