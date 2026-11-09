@@ -51,7 +51,8 @@ DlpProcessCreateNotifyEx(
 
     if (!NT_SUCCESS(status) || volume == NULL) {
         // Khong xac dinh duoc volume.
-        // Cho phep tiep tuc de tranh chan nham.
+        // Ghi nhan telemetry de phuc vu kiem thu, cho phep tiep tuc de tranh chan nham.
+        InterlockedIncrement(&g_DlpData.ExecutionVolumeLookupFailures);
         return;
     }
 
@@ -82,6 +83,11 @@ DlpProcessCreateNotifyEx(
         type = DlpClassifyVolumeNonBlocking(volume);
     }
 
+    if (type == DlpVolumeUnknown) {
+        // Ghi nhan telemetry volume chua ro loai de theo doi kiem thu
+        InterlockedIncrement(&g_DlpData.ExecutionUnknownVolumeCount);
+    }
+
     // Giai phong reference volume bat buoc.
     FltObjectDereference(volume);
     volume = NULL;
@@ -110,3 +116,4 @@ DlpProcessCreateNotifyEx(
         );
     }
 }
+

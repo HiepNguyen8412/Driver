@@ -93,6 +93,8 @@ typedef struct _DLP_GLOBAL_DATA {
     // Feature 2: USB Execution Protection
     volatile LONG EnableUsbExecutionBlock;
     volatile LONG DeniedUsbExecutions;
+    volatile LONG ExecutionVolumeLookupFailures; // Số lần không lấy được volume từ FileObject
+    volatile LONG ExecutionUnknownVolumeCount;    // Số lần volume chưa được xác định loại
     BOOLEAN ProcessNotifyRegistered;
 
     volatile LONG PolicyGeneration;  // Bộ đếm thế hệ chính sách (Generation Counter) để phát hiện race condition khi hot-plug

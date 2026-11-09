@@ -129,6 +129,8 @@ DriverEntry(
     InterlockedExchange(&g_DlpData.BlockFileOpen, FALSE);         // Read-only by default; allow read opens
     InterlockedExchange(&g_DlpData.EnableUsbExecutionBlock, FALSE); // Feature 2: Mac dinh OFF trong giai doan kiem thu VM
     InterlockedExchange(&g_DlpData.DeniedUsbExecutions, 0);
+    InterlockedExchange(&g_DlpData.ExecutionVolumeLookupFailures, 0);
+    InterlockedExchange(&g_DlpData.ExecutionUnknownVolumeCount, 0);
     g_DlpData.ProcessNotifyRegistered = FALSE;
     ExInitializeFastMutex(&g_DlpData.VolumeListLock);
     KeInitializeMutex(&g_DlpData.PolicyMutex, 0);
@@ -246,9 +248,16 @@ DlpFilterUnload(
         );
 
         if (!NT_SUCCESS(removeStatus)) {
-            DbgPrint("[DLP/EXEC] Remove callback failed: 0x%08X\n", (ULONG)removeStatus);
-            // Khong duoc tiep tuc giai phong code ma callback van co the su dung.
-            return removeStatus;
+            DbgPrintEx(
+                DPFLTR_IHVDRIVER_ID,
+                DPFLTR_ERROR_LEVEL,
+                "[DLP/EXEC] Callback removal failed: 0x%08X\n",
+                (ULONG)removeStatus
+            );
+
+            // Khong unregister filter va khong giai phong
+            // tai nguyen ma callback co the van su dung.
+            return STATUS_FLT_DO_NOT_DETACH;
         }
 
         g_DlpData.ProcessNotifyRegistered = FALSE;
