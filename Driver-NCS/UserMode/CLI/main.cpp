@@ -151,7 +151,7 @@ void PrintVolumeStatus(const std::string& driveInput) {
         return;
     }
 
-    DLP_COMMAND_MSG cmd = { 0 };
+    DLP_COMMAND_MSG cmd = {};
     cmd.Command = DlpCmdQueryVolumeStatus;
     wcsncpy_s(cmd.VolumeDeviceName, ntDevName, 64);
 
@@ -202,7 +202,7 @@ void PrintVolumeStatus(const std::string& driveInput) {
 }
 
 void PrintExecutionPolicy() {
-    DLP_COMMAND_MSG cmd = { 0 };
+    DLP_COMMAND_MSG cmd = {};
     cmd.Command = DlpCmdQueryExecutionPolicy;
 
     DLP_EXECUTION_POLICY_REPLY reply = { 0 };
@@ -223,7 +223,7 @@ void PrintExecutionPolicy() {
 }
 
 void SetExecutionPolicy(BOOL enable, BOOL strictMode) {
-    DLP_COMMAND_MSG cmd = { 0 };
+    DLP_COMMAND_MSG cmd = {};
     cmd.Command = DlpCmdSetExecutionPolicy;
     cmd.EnableDlpBlocking = enable ? TRUE : FALSE;
     cmd.BlockFileOpen = strictMode ? TRUE : FALSE;
@@ -315,7 +315,7 @@ int main(int argc, char* argv[]) {
                 mode = atoi(argv[2]);
             }
 
-            DLP_COMMAND_MSG cmd = { 0 };
+            DLP_COMMAND_MSG cmd = {};
             cmd.Command = DlpCmdSetPolicy;
             if (mode == 1) {
                 cmd.EnableDlpBlocking = TRUE;
@@ -364,7 +364,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (choice == 1) {
-            DLP_COMMAND_MSG cmd = { 0 };
+            DLP_COMMAND_MSG cmd = {};
             cmd.Command = DlpCmdSetPolicy;
             cmd.EnableDlpBlocking = TRUE;
             cmd.BlockFileOpen = FALSE;
@@ -379,7 +379,7 @@ int main(int argc, char* argv[]) {
                 std::cout << "[-] Gui chinh sach that bai. Error: 0x" << std::hex << hr << "\n";
             }
         } else if (choice == 2) {
-            DLP_COMMAND_MSG cmd = { 0 };
+            DLP_COMMAND_MSG cmd = {};
             cmd.Command = DlpCmdSetPolicy;
             cmd.EnableDlpBlocking = FALSE;
             cmd.BlockFileOpen = FALSE;
@@ -401,7 +401,7 @@ int main(int argc, char* argv[]) {
                 WCHAR ntDevName[128] = { 0 };
                 WCHAR driveLetter[4] = { (WCHAR)toupper(drive[0]), L':', L'\0' };
                 if (QueryDosDeviceW(driveLetter, ntDevName, 128) > 0) {
-                    DLP_COMMAND_MSG cmd = { 0 };
+                    DLP_COMMAND_MSG cmd = {};
                     cmd.Command = DlpCmdRegisterUsbVolume;
                     wcsncpy_s(cmd.VolumeDeviceName, ntDevName, 64);
 

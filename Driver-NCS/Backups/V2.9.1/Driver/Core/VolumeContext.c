@@ -571,11 +571,13 @@ typedef struct _DLP_STORAGE_IOCTL_CONTEXT {
 //
 // Completion Routine của Storage IOCTL theo mẫu chuẩn WDK Scenario 7
 //
+static IO_COMPLETION_ROUTINE DlpStorageIoctlCompletion;
+
 static NTSTATUS
 DlpStorageIoctlCompletion(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP Irp,
-    _In_opt_ PVOID Context
+    _In_reads_opt_(_Inexpressible_("varies")) PVOID Context
 )
 {
     UNREFERENCED_PARAMETER(DeviceObject);
@@ -1005,6 +1007,7 @@ DlpQueueClassificationWorkerIfUnknown(
         return;
     }
 
+#pragma warning(suppress: 6014) // Ownership transferred to DlpAsyncClassifyWorker via FltQueueGenericWorkItem
     PDLP_ASYNC_CLASSIFY_CONTEXT asyncCtx = (PDLP_ASYNC_CLASSIFY_CONTEXT)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         sizeof(DLP_ASYNC_CLASSIFY_CONTEXT),
@@ -1029,7 +1032,14 @@ DlpQueueClassificationWorkerIfUnknown(
     asyncCtx->DiskDeviceObject = diskDev; // Giữ tham chiếu từ FltGetDiskDeviceObject
     asyncCtx->VolumeContext = VolCtx;
 
-    FltObjectReference(asyncCtx->Volume);
+    status = FltObjectReference(asyncCtx->Volume);
+    if (!NT_SUCCESS(status)) {
+        ObDereferenceObject(asyncCtx->DiskDeviceObject);
+        FltFreeGenericWorkItem(workItem);
+        ExFreePoolWithTag(asyncCtx, DLP_POOL_TAG);
+        InterlockedExchange(&VolCtx->ClassificationPending, 0);
+        return;
+    }
     FltReferenceContext(VolCtx); // Giữ tham chiếu Context đảm bảo an toàn nếu unmount/teardown xảy ra
 
     status = FltQueueGenericWorkItem(

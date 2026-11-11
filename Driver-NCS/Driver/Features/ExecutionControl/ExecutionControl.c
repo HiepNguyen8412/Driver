@@ -105,6 +105,7 @@ DlpQueueAsyncExecNotification(
         return;
     }
 
+#pragma warning(suppress: 6014) // Ownership transferred to DlpAsyncExecNotifyWorker via FltQueueGenericWorkItem
     PDLP_ASYNC_EXEC_NOTIFY_CONTEXT notifyCtx = (PDLP_ASYNC_EXEC_NOTIFY_CONTEXT)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         sizeof(DLP_ASYNC_EXEC_NOTIFY_CONTEXT),

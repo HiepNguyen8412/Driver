@@ -64,7 +64,9 @@ DlpSendNotificationWithImageNameToUserMode(
         ustr.Buffer = msg.ProcessImageName;
         ustr.MaximumLength = sizeof(msg.ProcessImageName);
         ustr.Length = 0;
-        RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE);
+        if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE))) {
+            msg.ProcessImageName[0] = L'\0';
+        }
     } else if (ProcessId != 0) {
         PEPROCESS proc = NULL;
         if (NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)ProcessId, &proc))) {
@@ -76,7 +78,9 @@ DlpSendNotificationWithImageNameToUserMode(
                 ustr.Buffer = msg.ProcessImageName;
                 ustr.MaximumLength = sizeof(msg.ProcessImageName);
                 ustr.Length = 0;
-                RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE);
+                if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE))) {
+                    msg.ProcessImageName[0] = L'\0';
+                }
             }
             ObDereferenceObject(proc);
         }
@@ -270,7 +274,7 @@ DlpPortMessageNotify(
     __try {
         RtlCopyMemory(&localCmd, InputBuffer, sizeof(localCmd));
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
+    __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return GetExceptionCode();
     }
 
@@ -350,7 +354,7 @@ DlpPortMessageNotify(
                 sizeof(execReply)
             );
         }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
+        __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
             return GetExceptionCode();
         }
 
@@ -508,7 +512,7 @@ DlpPortMessageNotify(
             RtlCopyMemory(OutputBuffer, &localReply, sizeof(DLP_COMMAND_REPLY));
             *ReturnOutputBufferLength = sizeof(DLP_COMMAND_REPLY);
         }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
+        __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
             return GetExceptionCode();
         }
     }

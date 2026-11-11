@@ -1,0 +1,61 @@
+If:
+  PathMatch: Driver-NCS/(Driver|Common)/.*
+CompileFlags:
+  Add:
+    - -xc
+    - -std=gnu11
+    - -fms-extensions
+    - -fms-compatibility
+    - -D_WIN64
+    - -D_AMD64_
+    - -DAMD64
+    - -D_KERNEL_MODE
+    - -D_WIN32_WINNT=0x0A00
+    - -DWINVER=0x0A00
+    - -DWINNT=1
+    - -DNTDDI_VERSION=0xA000010
+    - -DDEPRECATE_DDK_FUNCTIONS=1
+    - -D_CRT_SECURE_NO_WARNINGS
+    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Driver/Core
+    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Driver/Features/DataLeak
+    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Driver/Features/ExecutionControl
+    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Common
+    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/km
+    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared
+    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/km/crt
+    - -Wno-pragma-pack
+    - -Wno-ignored-attributes
+    - -Wno-unknown-pragmas
+    - -Wno-microsoft-enum-value
+    - -Wno-visibility
+    - -Wno-comment
+    - -Wno-microsoft-anon-tag
+Diagnostics:
+  UnusedIncludes: None
+---
+If:
+  PathMatch: Driver-NCS/Common/DlpCommon\.h
+CompileFlags:
+  Add:
+    - -include
+    - fltKernel.h
+---
+If:
+  PathMatch: Driver-NCS/UserMode/.*
+CompileFlags:
+  Add:
+    - -fms-extensions
+    - -fms-compatibility
+    - -DWIN32
+    - -D_UNICODE
+    - -DUNICODE
+    - -D_WIN32_WINNT=0x0A00
+    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Common
+    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um
+    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared
+    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/ucrt
+    - -Wno-microsoft-enum-value
+    - -Wno-unknown-pragmas
+Diagnostics:
+  UnusedIncludes: None
+
