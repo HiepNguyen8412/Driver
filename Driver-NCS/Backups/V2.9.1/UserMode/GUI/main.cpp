@@ -115,11 +115,16 @@ struct AppState {
     BOOL bRunning;
     BOOL bConnected;
 
-    // Chế độ bảo vệ tổng thể
+    // Chế độ bảo vệ tổng thể (Feature 1 - Độc lập với Feature 2)
     BOOL MasterDlpEnabled;
-    BOOL BlockFileOpen; // TRUE = Khóa mở file; FALSE = Chỉ đọc (Read-Only)
+    BOOL BlockFileOpen; // Luôn FALSE (Read-Only)
     RECT ModeLockdownRect;
     RECT ModeReadOnlyRect;
+
+    // Feature 2: Chặn thực thi nhị phân trên USB (Độc lập với Feature 1)
+    BOOL ExecBlockEnabled;
+    BOOL ExecStrictMode;
+    RECT ExecToggleRect;
 
     // Danh sách các thiết bị USB đang cắm vào máy
     UsbDeviceInfo UsbList[MAX_USB_DEVICES];
@@ -190,6 +195,8 @@ void ProcessDlpNotification(HWND hWnd, const DLP_NOTIFICATION_MSG* notify);
 void AddEventToHistory(const WCHAR* procName, ULONG pid, const WCHAR* filePath, const WCHAR* actionStr, const WCHAR* resultStr, BOOL isViolation);
 void AppendLogToFile(const WCHAR* dateStr, const WCHAR* timeStr, const WCHAR* processName, ULONG pid, const WCHAR* filePath, const WCHAR* statusStr, const WCHAR* actionStr);
 BOOL SendDlpPolicyToDriver(BOOL bEnable, BOOL bBlockFileOpen);
+BOOL SendExecutionPolicyToDriver(BOOL bEnable, BOOL bStrictMode);
+BOOL QueryExecutionPolicyFromDriver();
 BOOL RegisterUsbVolumeToDriver(WCHAR driveLetter);
 void RefreshUsbDevices();
 LRESULT CALLBACK UsbViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -624,6 +631,7 @@ void ShowTrayBalloon(HWND hWnd, const WCHAR* title, const WCHAR* msg) {
 // Gửi chính sách DLP xuống Driver qua FilterSendMessage
 //
 BOOL SendDlpPolicyToDriver(BOOL bEnable, BOOL bBlockFileOpen) {
+    UNREFERENCED_PARAMETER(bBlockFileOpen);
     EnterCriticalSection(&g_PortLock);
     if (g_App.hPort == INVALID_HANDLE_VALUE || !g_App.bConnected) {
         LeaveCriticalSection(&g_PortLock);
@@ -649,6 +657,70 @@ BOOL SendDlpPolicyToDriver(BOOL bEnable, BOOL bBlockFileOpen) {
     LeaveCriticalSection(&g_PortLock);
 
     return SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0;
+}
+
+BOOL SendExecutionPolicyToDriver(BOOL bEnable, BOOL bStrictMode) {
+    EnterCriticalSection(&g_PortLock);
+    if (g_App.hPort == INVALID_HANDLE_VALUE || !g_App.bConnected) {
+        LeaveCriticalSection(&g_PortLock);
+        return FALSE;
+    }
+
+    DLP_COMMAND_MSG cmd = {};
+    cmd.Command = DlpCmdSetExecutionPolicy;
+    cmd.EnableDlpBlocking = bEnable ? TRUE : FALSE;
+    cmd.BlockFileOpen = bStrictMode ? TRUE : FALSE;
+
+    DLP_EXECUTION_POLICY_REPLY reply = { 0 };
+    DWORD bytesReturned = 0;
+
+    HRESULT hr = FilterSendMessage(
+        g_App.hPort,
+        &cmd,
+        sizeof(cmd),
+        &reply,
+        sizeof(reply),
+        &bytesReturned
+    );
+    LeaveCriticalSection(&g_PortLock);
+
+    if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+        g_App.ExecBlockEnabled = reply.Enabled ? TRUE : FALSE;
+        g_App.ExecStrictMode = (reply.Reserved[0] != 0) ? TRUE : FALSE;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL QueryExecutionPolicyFromDriver() {
+    EnterCriticalSection(&g_PortLock);
+    if (g_App.hPort == INVALID_HANDLE_VALUE || !g_App.bConnected) {
+        LeaveCriticalSection(&g_PortLock);
+        return FALSE;
+    }
+
+    DLP_COMMAND_MSG cmd = {};
+    cmd.Command = DlpCmdQueryExecutionPolicy;
+
+    DLP_EXECUTION_POLICY_REPLY reply = { 0 };
+    DWORD bytesReturned = 0;
+
+    HRESULT hr = FilterSendMessage(
+        g_App.hPort,
+        &cmd,
+        sizeof(cmd),
+        &reply,
+        sizeof(reply),
+        &bytesReturned
+    );
+    LeaveCriticalSection(&g_PortLock);
+
+    if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+        g_App.ExecBlockEnabled = reply.Enabled ? TRUE : FALSE;
+        g_App.ExecStrictMode = (reply.Reserved[0] != 0) ? TRUE : FALSE;
+        return TRUE;
+    }
+    return FALSE;
 }
 
 //
@@ -722,6 +794,8 @@ BOOL TryConnectDriver() {
             g_App.bConnected = FALSE;
             LeaveCriticalSection(&g_PortLock);
         } else {
+            // Đồng bộ trạng thái Feature 2 từ kernel
+            QueryExecutionPolicyFromDriver();
             // Đăng ký toàn bộ thiết bị USB hiện có xuống Driver
             for (int i = 0; i < g_App.UsbCount; i++) {
                 RegisterUsbVolumeToDriver(g_App.UsbList[i].DriveLetter);
@@ -952,12 +1026,15 @@ void ProcessDlpNotification(HWND hWnd, const DLP_NOTIFICATION_MSG* notify) {
     WCHAR dosPath[512] = { 0 };
     ConvertNtPathToDosPath(notify->TargetFilePath, dosPath, ARRAYSIZE(dosPath));
 
-    BOOL isLockdownDeny = (notify->FinalStatus == (NTSTATUS)0xC0000022L);
-    const WCHAR* action = isLockdownDeny ?
-        L"Chặn mở / đọc file trên USB" : L"Chặn tạo / ghi / sửa / xóa file";
-    const WCHAR* result = isLockdownDeny ?
-        L"ACCESS DENIED (0xC0000022)" : L"WRITE PROTECTED (0xC00000A2)";
-    const WCHAR* status = isLockdownDeny ?
+    BOOL isExecBlocked = (notify->Type == DlpNotifyExecBlocked);
+    BOOL isLockdownDeny = (!isExecBlocked && notify->FinalStatus == (NTSTATUS)0xC0000022L);
+    const WCHAR* action = isExecBlocked ?
+        L"Chặn thực thi chương trình từ USB" :
+        (isLockdownDeny ? L"Chặn mở / đọc file trên USB" : L"Chặn tạo / ghi / sửa / xóa file");
+    const WCHAR* result = isExecBlocked ?
+        L"EXEC BLOCKED (0xC0000022)" :
+        (isLockdownDeny ? L"ACCESS DENIED (0xC0000022)" : L"WRITE PROTECTED (0xC00000A2)");
+    const WCHAR* status = (isExecBlocked || isLockdownDeny) ?
         L"STATUS_ACCESS_DENIED (0xC0000022)" : L"STATUS_MEDIA_WRITE_PROTECTED (0xC00000A2)";
 
     // 1. Luôn ghi nhật ký kiểm toán vào file DlpEvents.log (Lossless audit)
@@ -987,7 +1064,14 @@ void ProcessDlpNotification(HWND hWnd, const DLP_NOTIFICATION_MSG* notify) {
 
     // 4. Bắn thông báo Toast Balloon chuyên dụng nếu không bị spam
     if (!isSpam) {
-        if (isLockdownDeny) {
+        if (isExecBlocked) {
+            WCHAR balloonMsg[256];
+            StringCchPrintfW(balloonMsg, 256,
+                L"Đã chặn chạy tệp thực thi trên USB: %s\n"
+                L"Tiến trình: %s (PID: %u) · STATUS_ACCESS_DENIED",
+                dosPath, procName, notify->ProcessId);
+            ShowTrayBalloon(hWnd, L"DLP — Đã chặn thực thi từ USB", balloonMsg);
+        } else if (isLockdownDeny) {
             WCHAR balloonMsg[256];
             StringCchPrintfW(balloonMsg, 256,
                 L"Không thể mở %s vì USB đang ở chế độ Khóa mở file hoàn toàn.\n"
@@ -1061,7 +1145,7 @@ DWORD WINAPI ListenerThread(LPVOID lpParam) {
         if (hr == S_OK) {
             PDLP_NOTIFICATION_MSG notify = &msgBuffer.Notification;
 
-            if (notify->Type == DlpNotifyFileBlocked) {
+            if (notify->Type == DlpNotifyFileBlocked || notify->Type == DlpNotifyExecBlocked) {
                 // Chuyển sự kiện sang luồng giao diện chính để xử lý an toàn và tuần tự
                 PDLP_NOTIFICATION_MSG pMsg = (PDLP_NOTIFICATION_MSG)malloc(sizeof(DLP_NOTIFICATION_MSG));
                 if (pMsg != NULL) {
@@ -1354,7 +1438,9 @@ void OnPaint(HWND hWnd) {
     g.DrawString(g_App.bConnected ? L"Driver đã kết nối" : L"Driver mất kết nối", -1,
         &sideStatusFont, PointF(42.0f, (REAL)(sideStatusY + 12)), &sidebarText);
     const WCHAR* policyStatus = !g_App.bConnected ? L"Chính sách chưa xác nhận" :
-        (g_App.MasterDlpEnabled ? L"Đang chặn truy cập file" : L"Chính sách đang tắt");
+        ((g_App.MasterDlpEnabled && g_App.ExecBlockEnabled) ? L"Chống ghi + Chặn chạy EXE" :
+        (g_App.MasterDlpEnabled ? L"Chống ghi USB (Read-Only)" :
+        (g_App.ExecBlockEnabled ? L"Chặn thực thi USB" : L"Tất cả bảo vệ đang tắt")));
     g.DrawString(policyStatus, -1, &bodyFont, PointF(26.0f, (REAL)(sideStatusY + 43)), &sidebarText);
 
     // Page heading and global actions.
@@ -1433,19 +1519,35 @@ void OnPaint(HWND hWnd) {
 
         curY += masterH + 12;
 
-        // A2. Thông tin chính sách bảo vệ: Chống ghi dữ liệu (Read-Only)
+        // A2. Feature 2: Chặn thực thi nhị phân từ USB (Công tắc độc lập với Read-Only)
         int modeCardH = 74;
         SolidBrush modeCardBg(Palette::Surface);
-        Pen modeCardBorder(Palette::Border, 1.0f);
+        Pen modeCardBorder((g_App.bConnected && g_App.ExecBlockEnabled) ? Palette::Success : Palette::Border, 1.5f);
         DrawRoundedRect(g, &modeCardBg, &modeCardBorder, marginX, curY, contentW, modeCardH, 10);
 
         SolidBrush modeTitle(Palette::Text);
-        g.DrawString(L"CHÍNH SÁCH BẢO VỆ USB: CHỐNG GHI DỮ LIỆU (READ-ONLY)", -1, &boldFont, PointF((REAL)(marginX + 18), (REAL)(curY + 12)), &modeTitle);
+        g.DrawString(L"CHẶN THỰC THI CHƯƠNG TRÌNH TỪ USB (FEATURE 2 - ĐỘC LẬP)", -1, &cardTitleFont, PointF((REAL)(marginX + 18), (REAL)(curY + 12)), &modeTitle);
 
-        SolidBrush modeDesc(Palette::TextSecondary);
-        g.DrawString(L"• Cho phép mở và đọc file trên USB bằng mọi ứng dụng (Word, VS Code, Notepad...)\n"
-                     L"• Chặn lưu đè (Ctrl+S), AutoSave, tạo file mới/file tạm và xóa file trên USB.",
-                     -1, &bodyFont, PointF((REAL)(marginX + 18), (REAL)(curY + 34)), &modeDesc);
+        SolidBrush modeDesc(Palette::TextMuted);
+        g.DrawString(L"• Chặn tạo tiến trình có executable nằm trên USB (độc lập với công tắc Read-Only).\n"
+                     L"• Vẫn cho phép Notepad, VS Code đọc file; không chặn tiến trình trên ổ C: nội bộ.",
+                     -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 32)), &modeDesc);
+
+        int execSwX = marginX + contentW - 74;
+        int execSwY = curY + 22;
+        DrawToggleSwitch(g, execSwX, execSwY, g_App.bConnected && g_App.ExecBlockEnabled, &g_App.ExecToggleRect);
+
+        RectF execSwLabelRect((REAL)(execSwX - 10), (REAL)(execSwY + 30), 76.0f, 16.0f);
+        if (!g_App.bConnected) {
+            SolidBrush offB(Palette::Warning);
+            g.DrawString(L"CHƯA KẾT NỐI", -1, &badgeF, execSwLabelRect, &sfC, &offB);
+        } else if (g_App.ExecBlockEnabled) {
+            SolidBrush onB(Palette::Success);
+            g.DrawString(L"ĐANG BẬT", -1, &badgeF, execSwLabelRect, &sfC, &onB);
+        } else {
+            SolidBrush offB(Palette::TextMuted);
+            g.DrawString(L"ĐÃ TẮT", -1, &badgeF, execSwLabelRect, &sfC, &offB);
+        }
 
         SetRectEmpty(&g_App.ModeLockdownRect);
         SetRectEmpty(&g_App.ModeReadOnlyRect);
@@ -1812,6 +1914,21 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
                 g_App.UsbList[i].IsBlocked = g_App.MasterDlpEnabled;
             }
 
+            InvalidateRect(hWnd, NULL, FALSE);
+            return;
+        }
+
+        // Feature 2 Toggle (USB Execution Protection - Independent Switch)
+        if (PtInRect(&g_App.ExecToggleRect, pt)) {
+            if (!g_App.bConnected) {
+                MessageBoxW(hWnd, L"Driver chưa kết nối nên chưa thể áp dụng chính sách. Hãy kết nối driver trước.", L"Driver chưa sẵn sàng", MB_ICONWARNING);
+                return;
+            }
+            BOOL enable = !g_App.ExecBlockEnabled;
+            if (!SendExecutionPolicyToDriver(enable, FALSE)) {
+                MessageBoxW(hWnd, L"Không gửi được chính sách Feature 2 tới driver. Kiểm tra kết nối rồi thử lại.", L"Không cập nhật được", MB_ICONERROR);
+                return;
+            }
             InvalidateRect(hWnd, NULL, FALSE);
             return;
         }

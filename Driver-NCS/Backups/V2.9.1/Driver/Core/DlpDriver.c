@@ -13,12 +13,6 @@ CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
         IRP_MJ_CREATE,
         0,
         DlpPreCreate,
-        DlpPostCreate
-    },
-    {
-        IRP_MJ_READ,
-        0,
-        DlpPreRead,
         NULL
     },
     {
@@ -104,15 +98,19 @@ CONST FLT_REGISTRATION FilterRegistration = {
 };
 
 //
-// Xác định tên Volume hệ thống (\SystemRoot, thường là C:) từ Symbolic Link của Windows Kernel
-// Đảm bảo nhận diện 100% ổ hệ thống là DlpVolumeInternal trên mọi môi trường (Physical, VM, Cloud)
+// Xác định tên Volume hệ thống (\SystemRoot, thường là C:) bằng cách mở thư mục \SystemRoot
+// để Kernel tự phân giải mọi lớp symlink (\SystemRoot -> \Device\BootDevice\WINDOWS -> \Device\HarddiskVolumeX)
+// Đảm bảo nhận diện 100% ổ hệ thống khớp RealDeviceName trên mọi môi trường (Physical, VM, Cloud)
 //
 NTSTATUS
 DlpInitSystemVolumeInfo(VOID)
 {
-    UNICODE_STRING linkName = RTL_CONSTANT_STRING(L"\\SystemRoot");
+    UNICODE_STRING sysRootPath = RTL_CONSTANT_STRING(L"\\SystemRoot");
     OBJECT_ATTRIBUTES objAttr;
-    HANDLE linkHandle = NULL;
+    IO_STATUS_BLOCK ioStatus = { 0 };
+    HANDLE dirHandle = NULL;
+    PFILE_OBJECT fileObj = NULL;
+    PFLT_VOLUME sysVolume = NULL;
     NTSTATUS status;
 
     g_DlpData.SystemVolumeVerified = FALSE;
@@ -120,51 +118,104 @@ DlpInitSystemVolumeInfo(VOID)
 
     InitializeObjectAttributes(
         &objAttr,
-        &linkName,
+        &sysRootPath,
         OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
         NULL,
         NULL
     );
 
-    status = ZwOpenSymbolicLinkObject(&linkHandle, GENERIC_READ, &objAttr);
-    if (NT_SUCCESS(status)) {
-        WCHAR targetBuffer[260] = { 0 };
-        UNICODE_STRING targetString;
-        targetString.Buffer = targetBuffer;
-        targetString.Length = 0;
-        targetString.MaximumLength = sizeof(targetBuffer);
+    status = ZwOpenFile(
+        &dirHandle,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        &objAttr,
+        &ioStatus,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT
+    );
 
-        status = ZwQuerySymbolicLinkObject(linkHandle, &targetString, NULL);
-        if (NT_SUCCESS(status) && targetString.Length > 0) {
-            // targetString ví dụ: "\Device\HarddiskVolume3\Windows"
-            // Trích xuất phần Volume prefix trước dấu gạch chéo thứ 3: "\Device\HarddiskVolume3"
-            USHORT slashCount = 0;
-            USHORT volChars = 0;
-            USHORT totalChars = targetString.Length / sizeof(WCHAR);
-
-            for (USHORT i = 0; i < totalChars; i++) {
-                if (targetString.Buffer[i] == L'\\') {
-                    slashCount++;
-                    if (slashCount == 3) {
-                        volChars = i;
-                        break;
-                    }
-                }
-            }
-
-            if (volChars > 0 && volChars < 64) {
-                RtlCopyMemory(g_DlpData.SystemVolumeName, targetString.Buffer, volChars * sizeof(WCHAR));
-                g_DlpData.SystemVolumeName[volChars] = L'\0';
-                g_DlpData.SystemVolumeVerified = TRUE;
-
-                DbgPrint("[DLP] Phat hien System Volume thanh cong: %ws (Xac minh o he thong 100%% noi bo)\n",
-                    g_DlpData.SystemVolumeName);
-            }
-        }
-        ZwClose(linkHandle);
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("[DLP] DlpInitSystemVolumeInfo: ZwOpenFile(\\SystemRoot) that bai: 0x%08X\n", status);
+        return status;
     }
 
-    return status;
+    status = ObReferenceObjectByHandle(
+        dirHandle,
+        0,
+        *IoFileObjectType,
+        KernelMode,
+        (PVOID*)&fileObj,
+        NULL
+    );
+    ZwClose(dirHandle);
+
+    if (!NT_SUCCESS(status) || fileObj == NULL) {
+        DbgPrint("[DLP] DlpInitSystemVolumeInfo: ObReferenceObjectByHandle that bai: 0x%08X\n", status);
+        return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+    }
+
+    // Cách 1: Truy xuất trực tiếp PFLT_VOLUME và RealDeviceName qua Filter Manager
+    if (g_DlpData.FilterHandle != NULL) {
+        status = FltGetVolumeFromFileObject(g_DlpData.FilterHandle, fileObj, &sysVolume);
+        if (NT_SUCCESS(status) && sysVolume != NULL) {
+            UCHAR propBuffer[sizeof(FLT_VOLUME_PROPERTIES) + 512];
+            PFLT_VOLUME_PROPERTIES props = (PFLT_VOLUME_PROPERTIES)propBuffer;
+            ULONG lenRet = 0;
+
+            RtlZeroMemory(propBuffer, sizeof(propBuffer));
+            status = FltGetVolumeProperties(sysVolume, props, sizeof(propBuffer), &lenRet);
+            if (NT_SUCCESS(status) &&
+                props->RealDeviceName.Buffer != NULL &&
+                props->RealDeviceName.Length > 0)
+            {
+                ULONG chars = props->RealDeviceName.Length / sizeof(WCHAR);
+                if (chars > 0 && chars < 64) {
+                    RtlCopyMemory(g_DlpData.SystemVolumeName, props->RealDeviceName.Buffer, chars * sizeof(WCHAR));
+                    g_DlpData.SystemVolumeName[chars] = L'\0';
+                    g_DlpData.SystemVolumeVerified = TRUE;
+                }
+            }
+            FltObjectDereference(sysVolume);
+            sysVolume = NULL;
+        }
+    }
+
+    // Cách 2 (Fallback): Truy vấn Object Name trực tiếp từ Vpb->RealDevice hoặc DeviceObject
+    if (!g_DlpData.SystemVolumeVerified) {
+        PDEVICE_OBJECT targetDev = (fileObj->Vpb != NULL && fileObj->Vpb->RealDevice != NULL)
+            ? fileObj->Vpb->RealDevice
+            : fileObj->DeviceObject;
+
+        if (targetDev != NULL) {
+            UCHAR nameBuffer[sizeof(OBJECT_NAME_INFORMATION) + 260 * sizeof(WCHAR)];
+            POBJECT_NAME_INFORMATION nameInfo = (POBJECT_NAME_INFORMATION)nameBuffer;
+            ULONG lenRet = 0;
+
+            RtlZeroMemory(nameBuffer, sizeof(nameBuffer));
+            status = ObQueryNameString(targetDev, nameInfo, sizeof(nameBuffer), &lenRet);
+            if (NT_SUCCESS(status) &&
+                nameInfo->Name.Buffer != NULL &&
+                nameInfo->Name.Length > 0)
+            {
+                ULONG chars = nameInfo->Name.Length / sizeof(WCHAR);
+                if (chars > 0 && chars < 64) {
+                    RtlCopyMemory(g_DlpData.SystemVolumeName, nameInfo->Name.Buffer, chars * sizeof(WCHAR));
+                    g_DlpData.SystemVolumeName[chars] = L'\0';
+                    g_DlpData.SystemVolumeVerified = TRUE;
+                }
+            }
+        }
+    }
+
+    ObDereferenceObject(fileObj);
+
+    if (g_DlpData.SystemVolumeVerified) {
+        DbgPrint("[DLP] Phat hien System Volume thanh cong: %ws (Xac minh o he thong 100%% noi bo)\n",
+            g_DlpData.SystemVolumeName);
+        return STATUS_SUCCESS;
+    }
+
+    DbgPrint("[DLP] CANH BAO: Khong xac minh duoc System Volume canonical! Status: 0x%08X\n", status);
+    return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
 }
 
 //
@@ -197,11 +248,9 @@ DriverEntry(
     InterlockedExchange(&g_DlpData.ExecutionUnknownVolumeCount, 0);
     InterlockedExchange(&g_DlpData.BlockUnknownVolumesOnExec, FALSE); // Mặc định Permissive để chống chặn nhầm
     g_DlpData.ProcessNotifyRegistered = FALSE;
+    KeInitializeSpinLock(&g_DlpData.ClientPortLock);
     ExInitializeFastMutex(&g_DlpData.VolumeListLock);
     KeInitializeMutex(&g_DlpData.PolicyMutex, 0);
-
-    // Xác định tên Volume hệ thống (\SystemRoot, C:) ngay khi khởi tạo
-    DlpInitSystemVolumeInfo();
 
     //
     // 1. Đăng ký Minifilter với Filter Manager
@@ -216,6 +265,10 @@ DriverEntry(
         DbgPrint("[DLP] FltRegisterFilter that bai! Status: 0x%08X\n", status);
         return status;
     }
+
+    // Xác định chính xác tên Volume hệ thống (\SystemRoot -> \Device\HarddiskVolumeX)
+    // Phải hoàn tất trước FltStartFiltering() để DlpInstanceSetup nhận diện ngay ổ C:
+    DlpInitSystemVolumeInfo();
 
     //
     // 2. Thiết lập Communication Port để giao tiếp User-Mode Service/GUI
@@ -244,7 +297,7 @@ DriverEntry(
         DlpPortConnectNotify,
         DlpPortDisconnectNotify,
         DlpPortMessageNotify,
-        32 // Cho phep toi da 32 ket noi dong thoi (ho tro ket noi lai tuc thi khong lo bi ngat)
+        DLP_MAX_CLIENT_PORTS // Cho phep toi da 32 ket noi dong thoi (khop mang ClientPorts)
     );
 
     FltFreeSecurityDescriptor(secDesc);
@@ -252,6 +305,7 @@ DriverEntry(
     if (!NT_SUCCESS(status)) {
         DbgPrint("[DLP] FltCreateCommunicationPort that bai! Status: 0x%08X\n", status);
         FltUnregisterFilter(g_DlpData.FilterHandle);
+        g_DlpData.FilterHandle = NULL;
         return status;
     }
 
@@ -262,7 +316,10 @@ DriverEntry(
     if (!NT_SUCCESS(status)) {
         DbgPrint("[DLP] FltStartFiltering that bai! Status: 0x%08X\n", status);
         FltCloseCommunicationPort(g_DlpData.ServerPort);
+        g_DlpData.ServerPort = NULL;
+        DlpCloseAllClientPorts();
         FltUnregisterFilter(g_DlpData.FilterHandle);
+        g_DlpData.FilterHandle = NULL;
         return status;
     }
 
@@ -282,6 +339,7 @@ DriverEntry(
             FltCloseCommunicationPort(g_DlpData.ServerPort);
             g_DlpData.ServerPort = NULL;
         }
+        DlpCloseAllClientPorts();
 
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;
@@ -331,19 +389,16 @@ DlpFilterUnload(
         g_DlpData.ProcessNotifyRegistered = FALSE;
     }
 
-    // 1. Đóng kết nối ClientPort nếu còn mở (giải phóng ngay lập tức kết nối tới GUI/CLI)
-    PFLT_PORT client = (PFLT_PORT)InterlockedExchangePointer((PVOID*)&g_DlpData.ClientPort, NULL);
-    if (client != NULL) {
-        FltCloseClientPort(g_DlpData.FilterHandle, &client);
-    }
-
-    // 2. Đóng Server Communication Port
+    // 1. Đóng Server Communication Port trước để ngăn kết nối mới phát sinh trong lúc unload
     if (g_DlpData.ServerPort != NULL) {
         FltCloseCommunicationPort(g_DlpData.ServerPort);
         g_DlpData.ServerPort = NULL;
     }
 
-    // 3. Hủy đăng ký Filter khỏi Filter Manager
+    // 2. Chờ rundown protection và đóng an toàn toàn bộ ClientPorts đang kết nối
+    DlpCloseAllClientPorts();
+
+    // 3. Hủy đăng ký Filter khỏi Filter Manager (chờ mọi Generic Work Item hoàn tất)
     if (g_DlpData.FilterHandle != NULL) {
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;

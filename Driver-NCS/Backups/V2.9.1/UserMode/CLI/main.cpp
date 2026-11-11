@@ -97,6 +97,37 @@ DWORD WINAPI NotificationListenerThread(LPVOID lpParam) {
                     std::cout << "\n[!!!] KHOA KHAN CAP: USB Volume da bi khoa cung thanh READ-ONLY de chong ro ri du lieu!\n\n";
                     break;
 
+                case DlpNotifyExecBlocked: {
+                    const char* statusName = "STATUS_ACCESS_DENIED (0xC0000022)";
+                    const char* actionName = "Chan thuc thi chuong trinh tu USB";
+                    std::cout << "\n================ [CANH BAO DLP - CHAN THUC THI TU USB] ================\n"
+                              << "-> Tien trinh:       " << (notify->ProcessImageName[0] ? WideToUtf8(notify->ProcessImageName) : "Unknown")
+                              << " (PID: " << notify->ProcessId << ")\n"
+                              << "-> Image muc tieu:   " << (notify->TargetFilePath[0] ? WideToUtf8(notify->TargetFilePath) : "(Unknown)") << "\n"
+                              << "-> Trang thai:       CHAN THANH CONG (" << statusName << ")\n"
+                              << "-> Hanh vi:          " << actionName << "\n"
+                              << "=================================================================================\n\n";
+
+                    FILE* fp = NULL;
+                    if (_wfopen_s(&fp, L"DlpEvents.log", L"a+, ccs=UTF-8") == 0 && fp != NULL) {
+                        time_t rawtime;
+                        time(&rawtime);
+                        struct tm timeinfo;
+                        localtime_s(&timeinfo, &rawtime);
+                        WCHAR timeBuf[64];
+                        wcsftime(timeBuf, 64, L"%Y-%m-%d %H:%M:%S", &timeinfo);
+                        fwprintf(fp, L"[%s] [BLOCKED-EXEC] Tien trinh: %s (PID: %u) | Image: %s | Hanh vi: %hs | Trang thai: %hs\n",
+                            timeBuf,
+                            (notify->ProcessImageName[0] ? notify->ProcessImageName : L"Unknown"),
+                            notify->ProcessId,
+                            (notify->TargetFilePath[0] ? notify->TargetFilePath : L"Unknown"),
+                            actionName,
+                            statusName);
+                        fclose(fp);
+                    }
+                    break;
+                }
+
                 default:
                     std::cout << "[CLI] Nhan thong diep khong ro tu Driver. Type = " << notify->Type << "\n";
                     break;
@@ -170,6 +201,50 @@ void PrintVolumeStatus(const std::string& driveInput) {
     }
 }
 
+void PrintExecutionPolicy() {
+    DLP_COMMAND_MSG cmd = { 0 };
+    cmd.Command = DlpCmdQueryExecutionPolicy;
+
+    DLP_EXECUTION_POLICY_REPLY reply = { 0 };
+    DWORD bytesReturned = 0;
+
+    HRESULT hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply), &bytesReturned);
+    if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+        std::cout << "\nDriver-NCS Feature 2 (USB Execution Protection)\n";
+        std::cout << "-----------------------------------------------\n";
+        std::cout << "Enabled            : " << (reply.Enabled ? "ON" : "OFF") << "\n";
+        std::cout << "UnknownPolicyMode  : " << (reply.Reserved[0] ? "Strict (Block Unknown)" : "Permissive (Allow Unknown)") << "\n";
+        std::cout << "SystemVolVerified  : " << (reply.Reserved[1] ? "YES" : "NO") << "\n";
+        std::cout << "DeniedProcessCount : " << reply.DeniedProcessCount << "\n";
+        std::cout << "-----------------------------------------------\n\n";
+    } else {
+        std::cout << "[-] Truy van Feature 2 that bai. HRESULT: 0x" << std::hex << hr << " Status: 0x" << (ULONG)reply.Status << "\n\n";
+    }
+}
+
+void SetExecutionPolicy(BOOL enable, BOOL strictMode) {
+    DLP_COMMAND_MSG cmd = { 0 };
+    cmd.Command = DlpCmdSetExecutionPolicy;
+    cmd.EnableDlpBlocking = enable ? TRUE : FALSE;
+    cmd.BlockFileOpen = strictMode ? TRUE : FALSE;
+
+    DLP_EXECUTION_POLICY_REPLY reply = { 0 };
+    DWORD bytesReturned = 0;
+
+    HRESULT hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply), &bytesReturned);
+    if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+        std::cout << "[+] Feature 2 (USB Execution Protection): " << (reply.Enabled ? "ON" : "OFF")
+                  << " | Mode: " << (reply.Reserved[0] ? "Strict" : "Permissive")
+                  << " | SystemVerified: " << (reply.Reserved[1] ? "YES" : "NO")
+                  << " | Denied: " << reply.DeniedProcessCount << "\n";
+        if (strictMode && !reply.Reserved[0]) {
+            std::cout << "[!] Luu y: Strict Mode khong duoc kich hoat vi System Volume chua xac minh!\n";
+        }
+    } else {
+        std::cout << "[-] Cap nhat Feature 2 that bai. Error: 0x" << std::hex << hr << "\n";
+    }
+}
+
 int main(int argc, char* argv[]) {
     SetConsoleOutputCP(CP_UTF8);
     std::cout << "=======================================================\n";
@@ -208,6 +283,20 @@ int main(int argc, char* argv[]) {
         if (_stricmp(argv[1], "querystatus") == 0 || _stricmp(argv[1], "status") == 0) {
             std::string targetDrive = (argc >= 3) ? argv[2] : "E:";
             PrintVolumeStatus(targetDrive);
+            CloseHandle(g_hPort);
+            return 0;
+        }
+        else if (_stricmp(argv[1], "exec") == 0) {
+            if (argc >= 3 && _stricmp(argv[2], "status") == 0) {
+                PrintExecutionPolicy();
+            } else if (argc >= 3 && _stricmp(argv[2], "on") == 0) {
+                BOOL strict = (argc >= 4 && _stricmp(argv[3], "strict") == 0);
+                SetExecutionPolicy(TRUE, strict);
+            } else if (argc >= 3 && _stricmp(argv[2], "off") == 0) {
+                SetExecutionPolicy(FALSE, FALSE);
+            } else {
+                std::cout << "Su dung: DlpCli.exe exec [status | on [strict] | off]\n";
+            }
             CloseHandle(g_hPort);
             return 0;
         }
@@ -258,11 +347,15 @@ int main(int argc, char* argv[]) {
     int choice = 0;
     while (g_bRunning) {
         std::cout << "\n================= MENU DIEU KHIEN DLP USB =================\n";
-        std::cout << "1. Bat bao ve: CHE DO CHONG GHI USB (Read-Only - Cho doc, chan sua/luu/xoa/file tam 0xC00000A2)\n";
-        std::cout << "2. Tat bao ve DLP\n";
+        std::cout << "1. Feature 1 ON : CHE DO CHONG GHI USB (Read-Only - 0xC00000A2)\n";
+        std::cout << "2. Feature 1 OFF: Tat bao ve chong ghi DLP\n";
         std::cout << "3. Dang ky o dia USB thu cong (QueryDosDevice)\n";
         std::cout << "4. Truy van trang thai Volume trong Kernel (DlpCmdQueryVolumeStatus)\n";
-        std::cout << "5. Thoat\n";
+        std::cout << "5. Feature 2 ON : Chan thuc thi USB (Permissive Mode)\n";
+        std::cout << "6. Feature 2 ON : Chan thuc thi USB (Strict Mode - chan Unknown)\n";
+        std::cout << "7. Feature 2 OFF: Tat chan thuc thi USB\n";
+        std::cout << "8. Truy van trang thai Feature 2 (DlpCmdQueryExecutionPolicy)\n";
+        std::cout << "9. Thoat\n";
         std::cout << "Lua chon cua ban: ";
         if (!(std::cin >> choice)) {
             std::cin.clear();
@@ -331,6 +424,14 @@ int main(int argc, char* argv[]) {
             std::cin >> drive;
             PrintVolumeStatus(drive);
         } else if (choice == 5) {
+            SetExecutionPolicy(TRUE, FALSE);
+        } else if (choice == 6) {
+            SetExecutionPolicy(TRUE, TRUE);
+        } else if (choice == 7) {
+            SetExecutionPolicy(FALSE, FALSE);
+        } else if (choice == 8) {
+            PrintExecutionPolicy();
+        } else if (choice == 9) {
             g_bRunning = FALSE;
             break;
         }

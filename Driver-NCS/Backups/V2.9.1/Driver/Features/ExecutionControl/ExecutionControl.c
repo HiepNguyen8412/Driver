@@ -1,32 +1,158 @@
 #include "DlpDriver.h"
 
 //
-// Kiểm tra chuỗi UNICODE_STRING có chứa chuỗi con không phân biệt hoa thường
+// Kiểm tra tiền tố UNICODE_STRING không phân biệt hoa thường (Prefix check an toàn tuyệt đối)
 //
 static BOOLEAN
-DlpUnicodeStringContainsIgnoreCase(
+DlpUnicodeStringStartsWithIgnoreCase(
     _In_ PCUNICODE_STRING Source,
-    _In_ PCWSTR Substring
+    _In_ PCWSTR Prefix
 )
 {
-    if (Source == NULL || Source->Buffer == NULL || Substring == NULL) {
+    if (Source == NULL || Source->Buffer == NULL || Prefix == NULL) {
         return FALSE;
     }
 
-    SIZE_T subLen = wcslen(Substring);
+    SIZE_T prefixLen = wcslen(Prefix);
     SIZE_T srcLen = Source->Length / sizeof(WCHAR);
 
-    if (srcLen < subLen) {
+    if (srcLen < prefixLen) {
         return FALSE;
     }
 
-    for (SIZE_T i = 0; i <= srcLen - subLen; i++) {
-        if (_wcsnicmp(&Source->Buffer[i], Substring, subLen) == 0) {
-            return TRUE;
+    return (_wcsnicmp(Source->Buffer, Prefix, prefixLen) == 0);
+}
+
+//
+// Xác minh đường dẫn executable có nằm trực tiếp trong thư mục Windows của System Volume hay không
+// Tuyệt đối không dùng substring match để tránh kẻ tấn công tạo E:\Windows\malware.exe nhằm vượt Strict Mode.
+//
+static BOOLEAN
+DlpIsSystemWindowsImagePath(
+    _In_opt_ PCUNICODE_STRING ImageFileName
+)
+{
+    if (ImageFileName == NULL || ImageFileName->Buffer == NULL || ImageFileName->Length == 0) {
+        return FALSE;
+    }
+
+    if (DlpUnicodeStringStartsWithIgnoreCase(ImageFileName, L"\\SystemRoot\\")) {
+        return TRUE;
+    }
+
+    if (g_DlpData.SystemVolumeVerified && g_DlpData.SystemVolumeName[0] != L'\0') {
+        WCHAR sysWinPrefix[80];
+        if (NT_SUCCESS(RtlStringCchPrintfW(
+                sysWinPrefix,
+                ARRAYSIZE(sysWinPrefix),
+                L"%ws\\Windows\\",
+                g_DlpData.SystemVolumeName)))
+        {
+            if (DlpUnicodeStringStartsWithIgnoreCase(ImageFileName, sysWinPrefix)) {
+                return TRUE;
+            }
         }
     }
 
     return FALSE;
+}
+
+typedef struct _DLP_ASYNC_EXEC_NOTIFY_CONTEXT {
+    ULONG ProcessId;
+    CHAR ProcessImageName[32];
+    WCHAR TargetPath[512];
+} DLP_ASYNC_EXEC_NOTIFY_CONTEXT, *PDLP_ASYNC_EXEC_NOTIFY_CONTEXT;
+
+static VOID
+DlpAsyncExecNotifyWorker(
+    _In_ PFLT_GENERIC_WORKITEM FltWorkItem,
+    _In_ PVOID FltObject,
+    _In_opt_ PVOID Context
+)
+{
+    UNREFERENCED_PARAMETER(FltObject);
+    PDLP_ASYNC_EXEC_NOTIFY_CONTEXT notifyCtx = (PDLP_ASYNC_EXEC_NOTIFY_CONTEXT)Context;
+
+    if (notifyCtx != NULL) {
+        UNICODE_STRING targetStr;
+        RtlInitUnicodeString(&targetStr, notifyCtx->TargetPath);
+
+        DlpSendNotificationWithImageNameToUserMode(
+            DlpNotifyExecBlocked,
+            notifyCtx->ProcessId,
+            (notifyCtx->ProcessImageName[0] != '\0') ? notifyCtx->ProcessImageName : NULL,
+            (targetStr.Length > 0) ? &targetStr : NULL,
+            STATUS_ACCESS_DENIED
+        );
+
+        ExFreePoolWithTag(notifyCtx, DLP_POOL_TAG);
+    }
+
+    FltFreeGenericWorkItem(FltWorkItem);
+}
+
+//
+// Gửi sự kiện chặn thực thi lên GUI hoàn toàn bất đồng bộ (không chờ GUI trong process callback)
+//
+static VOID
+DlpQueueAsyncExecNotification(
+    _In_ PEPROCESS Process,
+    _In_ HANDLE ProcessId,
+    _In_opt_ PCUNICODE_STRING ImageFileName
+)
+{
+    if (g_DlpData.FilterHandle == NULL) {
+        return;
+    }
+
+    PDLP_ASYNC_EXEC_NOTIFY_CONTEXT notifyCtx = (PDLP_ASYNC_EXEC_NOTIFY_CONTEXT)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(DLP_ASYNC_EXEC_NOTIFY_CONTEXT),
+        DLP_POOL_TAG
+    );
+    if (notifyCtx == NULL) {
+        return;
+    }
+
+    PFLT_GENERIC_WORKITEM workItem = FltAllocateGenericWorkItem();
+    if (workItem == NULL) {
+        ExFreePoolWithTag(notifyCtx, DLP_POOL_TAG);
+        return;
+    }
+
+    RtlZeroMemory(notifyCtx, sizeof(DLP_ASYNC_EXEC_NOTIFY_CONTEXT));
+    notifyCtx->ProcessId = HandleToULong(ProcessId);
+
+    // Lấy tên image của tiến trình đang bị chặn (hoặc fallback sang tiến trình cha gọi tạo)
+    PEPROCESS targetProc = (Process != NULL) ? Process : PsGetCurrentProcess();
+    if (targetProc != NULL) {
+        PCHAR imgName = (PCHAR)PsGetProcessImageFileName(targetProc);
+        if (imgName != NULL && imgName[0] != '\0') {
+            RtlStringCchCopyA(notifyCtx->ProcessImageName, sizeof(notifyCtx->ProcessImageName), imgName);
+        }
+    }
+
+    if (ImageFileName != NULL && ImageFileName->Buffer != NULL && ImageFileName->Length > 0) {
+        USHORT copyBytes = ImageFileName->Length;
+        if (copyBytes >= sizeof(notifyCtx->TargetPath)) {
+            copyBytes = sizeof(notifyCtx->TargetPath) - sizeof(WCHAR);
+        }
+        RtlCopyMemory(notifyCtx->TargetPath, ImageFileName->Buffer, copyBytes);
+        notifyCtx->TargetPath[copyBytes / sizeof(WCHAR)] = L'\0';
+    }
+
+    NTSTATUS status = FltQueueGenericWorkItem(
+        workItem,
+        g_DlpData.FilterHandle,
+        DlpAsyncExecNotifyWorker,
+        DelayedWorkQueue,
+        notifyCtx
+    );
+
+    if (!NT_SUCCESS(status)) {
+        FltFreeGenericWorkItem(workItem);
+        ExFreePoolWithTag(notifyCtx, DLP_POOL_TAG);
+    }
 }
 
 //
@@ -49,8 +175,6 @@ DlpProcessCreateNotifyEx(
     PUSB_VOLUME_CONTEXT volCtx = NULL;
     NTSTATUS status;
     DLP_VOLUME_TYPE type = DlpVolumeUnknown;
-
-    UNREFERENCED_PARAMETER(Process);
 
     // 1. NULL là thông báo tiến trình kết thúc -> Bỏ qua.
     if (CreateInfo == NULL) {
@@ -130,6 +254,8 @@ DlpProcessCreateNotifyEx(
         CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
         InterlockedIncrement(&g_DlpData.DeniedUsbExecutions);
 
+        DlpQueueAsyncExecNotification(Process, ProcessId, CreateInfo->ImageFileName);
+
         DbgPrintEx(
             DPFLTR_IHVDRIVER_ID,
             DPFLTR_INFO_LEVEL,
@@ -147,24 +273,9 @@ DlpProcessCreateNotifyEx(
     if (InterlockedCompareExchange(&g_DlpData.BlockUnknownVolumesOnExec, 0, 0) != 0) {
         //
         // ĐIỀU KIỆN AN TOÀN KHI BẬT STRICT MODE (Strict Mode Safety Guardrails):
-        // Tuyệt đối không cho phép Strict Mode chặn các tiến trình hoặc tệp hệ thống cốt lõi!
+        // Chỉ miễn trừ nếu prefix thực sự nằm trong thư mục Windows của System Volume đã xác minh.
         //
-        BOOLEAN isCriticalSystem = FALSE;
-
-        // 1. Miễn trừ tiến trình hệ thống cốt lõi (PID 4 = System)
-        if (ProcessId == (HANDLE)4) {
-            isCriticalSystem = TRUE;
-        }
-
-        // 2. Miễn trừ các executable image nằm trong thư mục Windows (\Windows\... hoặc \SystemRoot\...)
-        if (CreateInfo->ImageFileName != NULL && CreateInfo->ImageFileName->Buffer != NULL) {
-            if (DlpUnicodeStringContainsIgnoreCase(CreateInfo->ImageFileName, L"\\Windows\\") ||
-                DlpUnicodeStringContainsIgnoreCase(CreateInfo->ImageFileName, L"\\SystemRoot\\")) {
-                isCriticalSystem = TRUE;
-            }
-        }
-
-        if (isCriticalSystem) {
+        if (DlpIsSystemWindowsImagePath(CreateInfo->ImageFileName)) {
             DbgPrintEx(
                 DPFLTR_IHVDRIVER_ID,
                 DPFLTR_WARNING_LEVEL,
@@ -177,6 +288,8 @@ DlpProcessCreateNotifyEx(
         // Chế độ nghiêm ngặt (Strict / Zero-Trust): Chặn volume chưa xác minh
         CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
         InterlockedIncrement(&g_DlpData.DeniedUsbExecutions);
+
+        DlpQueueAsyncExecNotification(Process, ProcessId, CreateInfo->ImageFileName);
 
         DbgPrintEx(
             DPFLTR_IHVDRIVER_ID,

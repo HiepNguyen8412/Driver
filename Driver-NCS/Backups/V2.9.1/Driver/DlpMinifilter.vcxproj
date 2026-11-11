@@ -69,13 +69,14 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <WarningLevel>Level3</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
     <Link>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
       <AdditionalDependencies>fltMgr.lib;ntoskrnl.lib;hal.lib;BufferOverflowK.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
@@ -84,7 +85,7 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <WarningLevel>Level3</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
@@ -94,7 +95,8 @@
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <Profile>false</Profile>
       <!-- Avoid the WDK 10.0.26100 /pdbcompress path that fails with this VS 18 linker (LNK1101). -->
-      <AdditionalOptions>/osversion:10.0</AdditionalOptions>
+      <!-- /INTEGRITYCHECK bat buoc cho PsSetCreateProcessNotifyRoutineEx -->
+      <AdditionalOptions>/osversion:10.0 /INTEGRITYCHECK</AdditionalOptions>
     </Link>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
@@ -112,6 +114,7 @@
     <ClCompile Include="Core\DlpDriver.c" />
     <ClCompile Include="Core\VolumeContext.c" />
     <ClCompile Include="Features\DataLeak\FileFilter.c" />
+    <ClCompile Include="Features\ExecutionControl\ExecutionControl.c" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="DlpMinifilter.inf" />

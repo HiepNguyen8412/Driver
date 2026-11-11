@@ -46,7 +46,7 @@ typedef enum _DLP_VOLUME_TYPE {
 // Đảm bảo cả thế hệ chính sách và cờ bảo vệ được kiểm tra và ghi nhận trong 1 chu kỳ CAS 64-bit duy nhất
 //
 #define DLP_PACK_POLICY_STATE(type, enabled, gen) \
-    (((LONG64)(gen) << 32) | (((LONG64)(enabled) ? (LONG64)DLP_VOL_PROT_ENABLED : 0LL)) | ((LONG64)(type) & (LONG64)DLP_VOL_TYPE_MASK))
+    ((LONG64)(((ULONG64)(ULONG)(gen) << 32) | ((enabled) ? (ULONG64)DLP_VOL_PROT_ENABLED : 0ULL) | ((ULONG64)(type) & (ULONG64)DLP_VOL_TYPE_MASK)))
 
 #define DLP_EXTRACT_GEN(state64)        ((LONG)((state64) >> 32))
 #define DLP_EXTRACT_TYPE(state64)       ((DLP_VOLUME_TYPE)((state64) & DLP_VOL_TYPE_MASK))
@@ -71,12 +71,18 @@ typedef struct _USB_VOLUME_CONTEXT {
     volatile LONG ClassificationPending; // 1 = Đang có Generic Work Item phân loại, 0 = Không
     volatile LONG ClassificationRetries; // Số lần thử IOCTL thất bại (giới hạn tối đa 3 lần để tránh lặp vô hạn)
     volatile ULONG BusType;              // STORAGE_BUS_TYPE (BusTypeUsb = 7, etc.)
-    FAST_MUTEX Lock;                     // Khóa bảo vệ đồng bộ hóa context
 } USB_VOLUME_CONTEXT, *PUSB_VOLUME_CONTEXT;
 
 #define USB_VOLUME_CONTEXT_SIZE         sizeof(USB_VOLUME_CONTEXT)
 
 #define DLP_MAX_PROTECTED_VOLUMES       16
+#define DLP_MAX_CLIENT_PORTS            32
+
+typedef struct _DLP_CLIENT_SLOT {
+    PFLT_PORT Port;
+    EX_RUNDOWN_REF Rundown;
+    BOOLEAN Closing;
+} DLP_CLIENT_SLOT, *PDLP_CLIENT_SLOT;
 
 //
 // Biến toàn cục của Driver
@@ -84,7 +90,8 @@ typedef struct _USB_VOLUME_CONTEXT {
 typedef struct _DLP_GLOBAL_DATA {
     PFLT_FILTER FilterHandle;
     PFLT_PORT ServerPort;
-    PFLT_PORT ClientPort;
+    DLP_CLIENT_SLOT ClientPorts[DLP_MAX_CLIENT_PORTS];
+    KSPIN_LOCK ClientPortLock;
     
     // Feature 1: DLP Read-Only
     volatile LONG EnableDlpBlocking; // Đọc/ghi bằng Interlocked để đồng bộ giữa callback và control port.
@@ -164,14 +171,6 @@ DlpPreCreate(
     _Flt_CompletionContext_Outptr_ PVOID *CompletionContext
 );
 
-FLT_POSTOP_CALLBACK_STATUS
-DlpPostCreate(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _In_opt_ PVOID CompletionContext,
-    _In_ FLT_POST_OPERATION_FLAGS Flags
-);
-
 NTKERNELAPI
 UCHAR *
 PsGetProcessImageFileName(
@@ -180,13 +179,6 @@ PsGetProcessImageFileName(
 
 FLT_PREOP_CALLBACK_STATUS
 DlpPreSetInformation(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext
-);
-
-FLT_PREOP_CALLBACK_STATUS
-DlpPreRead(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
     _Flt_CompletionContext_Outptr_ PVOID *CompletionContext
@@ -261,6 +253,12 @@ DlpClassifyVolume(
     _In_ PFLT_VOLUME Volume
 );
 
+DLP_VOLUME_TYPE
+DlpClassifyVolumeWithBus(
+    _In_ PFLT_VOLUME Volume,
+    _Out_opt_ PSTORAGE_BUS_TYPE OutBusType
+);
+
 NTSTATUS
 DlpQueryStorageBusType(
     _In_ PDEVICE_OBJECT DiskDeviceObject,
@@ -319,6 +317,21 @@ DlpRegisterUsbVolumeName(
 BOOLEAN
 DlpIsVolumeNameProtected(
     _In_ PCWSTR VolumeName
+);
+
+ULONG
+DlpGetProtectedVolumeCount(VOID);
+
+VOID
+DlpCloseAllClientPorts(VOID);
+
+VOID
+DlpSendNotificationWithImageNameToUserMode(
+    _In_ DLP_NOTIFICATION_TYPE Type,
+    _In_ ULONG ProcessId,
+    _In_opt_ PCSTR ProcessImageNameAnsi,
+    _In_opt_ PCUNICODE_STRING FilePath,
+    _In_ NTSTATUS Status
 );
 
 VOID

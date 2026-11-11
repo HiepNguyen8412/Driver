@@ -25,7 +25,8 @@ typedef enum _DLP_NOTIFICATION_TYPE {
     DlpNotifyFileBlocked = 1,       // Phát hiện và chặn tạo/ghi file mới thành công
     DlpNotifyRollbackFailed,        // Rollback thất bại (Nguy cơ rò rỉ dữ liệu)
     DlpNotifyVolumeLockedReadOnly,  // Volume bị khóa thành Read-Only do đạt ngưỡng lỗi
-    DlpNotifyAvActionAllowed        // Tiến trình AV thực hiện thao tác được phê duyệt
+    DlpNotifyAvActionAllowed,       // Tiến trình AV thực hiện thao tác được phê duyệt
+    DlpNotifyExecBlocked            // Feature 2: Chặn thực thi tiến trình có image trên USB
 } DLP_NOTIFICATION_TYPE;
 
 //
@@ -74,8 +75,8 @@ typedef struct _DLP_VOLUME_STATUS_INFO {
 typedef struct _DLP_COMMAND_MSG {
     DLP_COMMAND_TYPE Command;
     ULONG TargetPid;
-    BOOLEAN EnableDlpBlocking;      // Bật/Tắt tính năng bảo vệ tổng thể
-    BOOLEAN BlockFileOpen;          // TRUE = Chặn mở file hoàn toàn; FALSE = Cho mở file (Chế độ Chỉ Đọc)
+    BOOLEAN EnableDlpBlocking;      // Bật/Tắt tính năng (Feature 1 hoặc Feature 2 tùy theo Command)
+    BOOLEAN BlockFileOpen;          // Feature 1: Luôn FALSE (Total Lockdown đã bỏ); Feature 2 (DlpCmdSetExecutionPolicy): Strict Mode (chặn Unknown)
     WCHAR VolumeDeviceName[64];     // Tên Volume vật lý (vd: \Device\HarddiskVolume3)
 } DLP_COMMAND_MSG, *PDLP_COMMAND_MSG;
 
@@ -95,7 +96,7 @@ typedef struct _DLP_COMMAND_REPLY {
 typedef struct _DLP_EXECUTION_POLICY_REPLY {
     NTSTATUS Status;
     BOOLEAN Enabled;
-    UCHAR Reserved[3];
+    UCHAR Reserved[3];              // Reserved[0]: StrictModeActive (0/1), Reserved[1]: SystemVolumeVerified (0/1)
     LONG DeniedProcessCount;
 } DLP_EXECUTION_POLICY_REPLY, *PDLP_EXECUTION_POLICY_REPLY;
 

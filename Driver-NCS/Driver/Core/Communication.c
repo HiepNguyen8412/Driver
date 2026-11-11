@@ -1,24 +1,51 @@
 #include "DlpDriver.h"
 
 //
-// Gửi thông báo từ Driver lên User-Mode Service/GUI
+// Đóng toàn bộ các ClientPort đang mở một cách an toàn với EX_RUNDOWN_REF (dùng trong Unload/Error)
 //
 VOID
-DlpSendNotificationToUserMode(
+DlpCloseAllClientPorts(VOID)
+{
+    for (ULONG i = 0; i < DLP_MAX_CLIENT_PORTS; i++) {
+        PDLP_CLIENT_SLOT slot = &g_DlpData.ClientPorts[i];
+        PFLT_PORT portToClose = NULL;
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&g_DlpData.ClientPortLock, &oldIrql);
+        if (slot->Port != NULL && !slot->Closing) {
+            slot->Closing = TRUE;
+            portToClose = slot->Port;
+            slot->Port = NULL;
+        }
+        KeReleaseSpinLock(&g_DlpData.ClientPortLock, oldIrql);
+
+        if (portToClose != NULL) {
+            ExWaitForRundownProtectionRelease(&slot->Rundown);
+            if (g_DlpData.FilterHandle != NULL) {
+                FltCloseClientPort(g_DlpData.FilterHandle, &portToClose);
+            }
+
+            KeAcquireSpinLock(&g_DlpData.ClientPortLock, &oldIrql);
+            slot->Closing = FALSE;
+            KeReleaseSpinLock(&g_DlpData.ClientPortLock, oldIrql);
+        }
+    }
+}
+
+//
+// Gửi thông báo từ Driver lên toàn bộ User-Mode client đang kết nối (Non-blocking, Rundown-protected)
+//
+VOID
+DlpSendNotificationWithImageNameToUserMode(
     _In_ DLP_NOTIFICATION_TYPE Type,
-    _In_ HANDLE ProcessId,
+    _In_ ULONG ProcessId,
+    _In_opt_ PCSTR ProcessImageNameAnsi,
     _In_opt_ PCUNICODE_STRING FilePath,
     _In_ NTSTATUS Status
 )
 {
-    // FltSendMessage và PsLookupProcessByProcessId chỉ được phép gọi ở IRQL < DISPATCH_LEVEL
-    if (KeGetCurrentIrql() >= DISPATCH_LEVEL) {
-        return;
-    }
-
-    // Nếu chưa có kết nối từ User-Mode thì bỏ qua
-    PFLT_PORT clientPort = g_DlpData.ClientPort;
-    if (clientPort == NULL) {
+    // FltSendMessage chỉ được phép gọi ở IRQL < DISPATCH_LEVEL
+    if (KeGetCurrentIrql() >= DISPATCH_LEVEL || g_DlpData.FilterHandle == NULL) {
         return;
     }
 
@@ -26,27 +53,36 @@ DlpSendNotificationToUserMode(
     RtlZeroMemory(&msg, sizeof(DLP_NOTIFICATION_MSG));
 
     msg.Type = Type;
-    msg.ProcessId = HandleToULong(ProcessId);
+    msg.ProcessId = ProcessId;
     KeQuerySystemTime(&msg.Timestamp);
     msg.FinalStatus = Status;
 
-    // Lấy tên file tiến trình (.exe) gửi lên GUI
-    PEPROCESS proc = NULL;
-    if (NT_SUCCESS(PsLookupProcessByProcessId(ProcessId, &proc))) {
-        PCHAR imgName = (PCHAR)PsGetProcessImageFileName(proc);
-        if (imgName != NULL) {
-            ANSI_STRING ansi;
-            RtlInitAnsiString(&ansi, imgName);
-            UNICODE_STRING ustr;
-            ustr.Buffer = msg.ProcessImageName;
-            ustr.MaximumLength = sizeof(msg.ProcessImageName);
-            ustr.Length = 0;
-            RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE);
+    if (ProcessImageNameAnsi != NULL) {
+        ANSI_STRING ansi;
+        UNICODE_STRING ustr;
+        RtlInitAnsiString(&ansi, ProcessImageNameAnsi);
+        ustr.Buffer = msg.ProcessImageName;
+        ustr.MaximumLength = sizeof(msg.ProcessImageName);
+        ustr.Length = 0;
+        RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE);
+    } else if (ProcessId != 0) {
+        PEPROCESS proc = NULL;
+        if (NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)ProcessId, &proc))) {
+            PCHAR imgName = (PCHAR)PsGetProcessImageFileName(proc);
+            if (imgName != NULL) {
+                ANSI_STRING ansi;
+                UNICODE_STRING ustr;
+                RtlInitAnsiString(&ansi, imgName);
+                ustr.Buffer = msg.ProcessImageName;
+                ustr.MaximumLength = sizeof(msg.ProcessImageName);
+                ustr.Length = 0;
+                RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE);
+            }
+            ObDereferenceObject(proc);
         }
-        ObDereferenceObject(proc);
     }
 
-    if (FilePath != NULL && FilePath->Buffer != NULL) {
+    if (FilePath != NULL && FilePath->Buffer != NULL && FilePath->Length > 0) {
         USHORT copyLen = FilePath->Length;
         if (copyLen >= sizeof(msg.TargetFilePath)) {
             copyLen = sizeof(msg.TargetFilePath) - sizeof(WCHAR);
@@ -57,34 +93,59 @@ DlpSendNotificationToUserMode(
 
     //
     // Gửi thông báo một chiều với Timeout = 0 (Non-blocking):
-    // Theo Microsoft Learn, khi *Timeout == 0, FltSendMessage không chờ ứng dụng UserMode nhận message.
-    // Nếu UserMode chưa có FilterGetMessage sẵn sàng, hàm trả STATUS_TIMEOUT (được phân loại là Success trong NT).
-    // Quyết định DENY trên đường I/O hoàn toàn độc lập với việc gửi thông báo này.
+    // Rundown protection bảo đảm ClientPort không bao giờ bị đóng/giải phóng khi FltSendMessage đang chạy.
     //
     LARGE_INTEGER timeout;
-    timeout.QuadPart = 0; // 0: Non-blocking, không stall luồng gọi I/O
+    timeout.QuadPart = 0;
 
-    // Không cần UserMode reply
-    NTSTATUS sendStatus = FltSendMessage(
-        g_DlpData.FilterHandle,
-        &clientPort,
-        &msg,
-        sizeof(DLP_NOTIFICATION_MSG),
-        NULL,
-        NULL,
-        &timeout
-    );
+    for (ULONG i = 0; i < DLP_MAX_CLIENT_PORTS; i++) {
+        PDLP_CLIENT_SLOT slot = &g_DlpData.ClientPorts[i];
+        PFLT_PORT port = NULL;
+        KIRQL oldIrql;
 
-    if (sendStatus == STATUS_TIMEOUT) {
-        // Message không được giao kịp thời do chưa có FilterGetMessage chờ sẵn.
-        // Tuyệt đối không ảnh hưởng tới quyết định DENY trong kernel.
-    } else if (!NT_SUCCESS(sendStatus)) {
-        // Port đã ngắt kết nối hoặc lỗi giao tiếp khác.
+        KeAcquireSpinLock(&g_DlpData.ClientPortLock, &oldIrql);
+        if (slot->Port != NULL && !slot->Closing && ExAcquireRundownProtection(&slot->Rundown)) {
+            port = slot->Port;
+        }
+        KeReleaseSpinLock(&g_DlpData.ClientPortLock, oldIrql);
+
+        if (port != NULL) {
+            (VOID)FltSendMessage(
+                g_DlpData.FilterHandle,
+                &port,
+                &msg,
+                sizeof(DLP_NOTIFICATION_MSG),
+                NULL,
+                NULL,
+                &timeout
+            );
+            ExReleaseRundownProtection(&slot->Rundown);
+        }
     }
 }
 
 //
-// Xử lý khi User-Mode Service/GUI kết nối vào Port
+// Wrapper tiện lợi gửi thông báo theo ProcessId trên luồng I/O
+//
+VOID
+DlpSendNotificationToUserMode(
+    _In_ DLP_NOTIFICATION_TYPE Type,
+    _In_ HANDLE ProcessId,
+    _In_opt_ PCUNICODE_STRING FilePath,
+    _In_ NTSTATUS Status
+)
+{
+    DlpSendNotificationWithImageNameToUserMode(
+        Type,
+        HandleToULong(ProcessId),
+        NULL,
+        FilePath,
+        Status
+    );
+}
+
+//
+// Xử lý khi User-Mode Service/GUI/CLI kết nối vào Port
 //
 NTSTATUS
 DlpPortConnectNotify(
@@ -101,16 +162,41 @@ DlpPortConnectNotify(
 
     PAGED_CODE();
 
-    DbgPrint("[DLP] User-Mode da ket noi thanh cong voi Communication Port.\n");
-    InterlockedExchangePointer((PVOID*)&g_DlpData.ClientPort, ClientPort);
     if (ConnectionCookie != NULL) {
-        *ConnectionCookie = (PVOID)ClientPort;
+        *ConnectionCookie = NULL;
     }
+
+    PDLP_CLIENT_SLOT assignedSlot = NULL;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&g_DlpData.ClientPortLock, &oldIrql);
+    for (ULONG i = 0; i < DLP_MAX_CLIENT_PORTS; i++) {
+        PDLP_CLIENT_SLOT slot = &g_DlpData.ClientPorts[i];
+        if (slot->Port == NULL && !slot->Closing) {
+            slot->Port = ClientPort;
+            slot->Closing = FALSE;
+            ExInitializeRundownProtection(&slot->Rundown);
+            assignedSlot = slot;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_DlpData.ClientPortLock, oldIrql);
+
+    if (assignedSlot == NULL) {
+        DbgPrint("[DLP] Khong con slot trong cho ClientPort moi.\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    if (ConnectionCookie != NULL) {
+        *ConnectionCookie = (PVOID)assignedSlot;
+    }
+
+    DbgPrint("[DLP] User-Mode da ket noi thanh cong voi Communication Port.\n");
     return STATUS_SUCCESS;
 }
 
 //
-// Xử lý khi User-Mode Service/GUI ngắt kết nối
+// Xử lý khi User-Mode Service/GUI/CLI ngắt kết nối
 //
 VOID
 DlpPortDisconnectNotify(
@@ -120,9 +206,32 @@ DlpPortDisconnectNotify(
     PAGED_CODE();
 
     DbgPrint("[DLP] User-Mode da ngat ket noi voi Communication Port.\n");
-    PFLT_PORT client = (PFLT_PORT)ConnectionCookie;
-    if (client != NULL) {
-        InterlockedCompareExchangePointer((PVOID*)&g_DlpData.ClientPort, NULL, client);
+
+    PDLP_CLIENT_SLOT slot = (PDLP_CLIENT_SLOT)ConnectionCookie;
+    if (slot < &g_DlpData.ClientPorts[0] ||
+        slot >= &g_DlpData.ClientPorts[DLP_MAX_CLIENT_PORTS])
+    {
+        return;
+    }
+
+    BOOLEAN needWait = FALSE;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&g_DlpData.ClientPortLock, &oldIrql);
+    if (slot->Port != NULL && !slot->Closing) {
+        slot->Closing = TRUE;
+        slot->Port = NULL;
+        needWait = TRUE;
+    }
+    KeReleaseSpinLock(&g_DlpData.ClientPortLock, oldIrql);
+
+    if (needWait) {
+        // Chờ toàn bộ lời gọi FltSendMessage đang dùng slot này kết thúc trước khi trả về Filter Manager
+        ExWaitForRundownProtectionRelease(&slot->Rundown);
+
+        KeAcquireSpinLock(&g_DlpData.ClientPortLock, &oldIrql);
+        slot->Closing = FALSE;
+        KeReleaseSpinLock(&g_DlpData.ClientPortLock, oldIrql);
         // Lưu ý: Tuyệt đối không gọi FltCloseClientPort ở đây.
         // Filter Manager sẽ tự động đóng ClientPort ngay sau khi hàm này hoàn tất.
     }
@@ -185,22 +294,32 @@ DlpPortMessageNotify(
 
         if (localCmd.Command == DlpCmdSetExecutionPolicy)
         {
-            InterlockedExchange(
-                &g_DlpData.EnableUsbExecutionBlock,
-                localCmd.EnableDlpBlocking ? TRUE : FALSE
-            );
-
+            BOOLEAN execEnable = (localCmd.EnableDlpBlocking != FALSE);
+            BOOLEAN strictRequested = (localCmd.BlockFileOpen != FALSE);
             // Điều kiện an toàn khi bật Strict: Chỉ cho phép bật Strict Mode khi
             // System Volume đã được xác minh để tránh nguy cơ làm tê liệt hệ điều hành
-            BOOLEAN allowStrict = localCmd.BlockFileOpen && g_DlpData.SystemVolumeVerified;
+            BOOLEAN allowStrict = strictRequested && g_DlpData.SystemVolumeVerified;
+
+            InterlockedExchange(
+                &g_DlpData.EnableUsbExecutionBlock,
+                execEnable ? TRUE : FALSE
+            );
 
             InterlockedExchange(
                 &g_DlpData.BlockUnknownVolumesOnExec,
                 allowStrict ? TRUE : FALSE
             );
 
+            if (strictRequested && !g_DlpData.SystemVolumeVerified) {
+                DbgPrintEx(
+                    DPFLTR_IHVDRIVER_ID,
+                    DPFLTR_WARNING_LEVEL,
+                    "[DLP/EXEC] Tu choi bat Strict Mode vi System Volume chua duoc xac minh! Giu Permissive.\n"
+                );
+            }
+
             DbgPrint("[DLP/EXEC] Cap nhat policy: EnableUsbExecutionBlock = %d, BlockUnknown = %d (SystemVerified = %d)\n",
-                g_DlpData.EnableUsbExecutionBlock, g_DlpData.BlockUnknownVolumesOnExec, g_DlpData.SystemVolumeVerified);
+                execEnable ? 1 : 0, allowStrict ? 1 : 0, g_DlpData.SystemVolumeVerified ? 1 : 0);
         }
 
         execReply.Status = STATUS_SUCCESS;
@@ -209,6 +328,14 @@ DlpPortMessageNotify(
             (InterlockedCompareExchange(
                 &g_DlpData.EnableUsbExecutionBlock,
                 0, 0) != 0);
+
+        execReply.Reserved[0] =
+            (InterlockedCompareExchange(
+                &g_DlpData.BlockUnknownVolumesOnExec,
+                0, 0) != 0) ? 1 : 0;
+
+        execReply.Reserved[1] = g_DlpData.SystemVolumeVerified ? 1 : 0;
+        execReply.Reserved[2] = 0;
 
         execReply.DeniedProcessCount =
             InterlockedCompareExchange(
@@ -273,7 +400,7 @@ DlpPortMessageNotify(
                 DlpRegisterUsbVolumeName(localCmd.VolumeDeviceName);
                 if (hasReply) {
                     localReply.Status = STATUS_SUCCESS;
-                    localReply.ActiveUsbVolumesCount = g_DlpData.ProtectedVolumeCount;
+                    localReply.ActiveUsbVolumesCount = DlpGetProtectedVolumeCount();
                 }
             } else {
                 if (hasReply) localReply.Status = STATUS_INVALID_PARAMETER;
@@ -281,6 +408,9 @@ DlpPortMessageNotify(
             break;
 
         case DlpCmdQueryVolumeStatus:
+            if (!hasReply) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
             if (localCmd.VolumeDeviceName[0] != L'\0') {
                 PFLT_VOLUME volume = NULL;
                 PUSB_VOLUME_CONTEXT ctx = NULL;
@@ -297,13 +427,30 @@ DlpPortMessageNotify(
                             BOOLEAN enabled = DLP_EXTRACT_ENABLED(state);
                             LONG gen = DLP_EXTRACT_GEN(state);
 
-                            STORAGE_BUS_TYPE busType = (STORAGE_BUS_TYPE)ctx->BusType;
+                            STORAGE_BUS_TYPE busType = (STORAGE_BUS_TYPE)InterlockedCompareExchange((volatile LONG*)&ctx->BusType, 0, 0);
                             if (busType == BusTypeUnknown) {
                                 PDEVICE_OBJECT diskDev = NULL;
                                 if (NT_SUCCESS(FltGetDiskDeviceObject(volume, &diskDev)) && diskDev != NULL) {
-                                    DlpQueryStorageBusType(diskDev, &busType);
+                                    if (NT_SUCCESS(DlpQueryStorageBusType(diskDev, &busType)) && busType != BusTypeUnknown) {
+                                        InterlockedExchange((volatile LONG*)&ctx->BusType, (LONG)busType);
+                                    }
                                     ObDereferenceObject(diskDev);
                                 }
+                            }
+
+                            // Nếu phát hiện được BusType phần cứng mà Context vẫn là Unknown -> cam kết ngay vào cache
+                            if (type == DlpVolumeUnknown && busType != BusTypeUnknown) {
+                                DLP_VOLUME_TYPE verifiedType = (busType == BusTypeUsb) ? DlpVolumeUsb : DlpVolumeInternal;
+                                KeWaitForSingleObject(&g_DlpData.PolicyMutex, Executive, KernelMode, FALSE, NULL);
+                                LONG curGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
+                                BOOLEAN masterEn = (InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0) != 0);
+                                DlpCommitClassifiedTypeLocked(ctx, verifiedType, curGen, masterEn);
+                                KeReleaseMutex(&g_DlpData.PolicyMutex, FALSE);
+
+                                state = InterlockedCompareExchange64(&ctx->CombinedPolicyState, 0, 0);
+                                type = DLP_EXTRACT_TYPE(state);
+                                enabled = DLP_EXTRACT_ENABLED(state);
+                                gen = DLP_EXTRACT_GEN(state);
                             }
 
                             RtlStringCchCopyW(localReply.VolumeStatus.VolumeDeviceName, 64, localCmd.VolumeDeviceName);

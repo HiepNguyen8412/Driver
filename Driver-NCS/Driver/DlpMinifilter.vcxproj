@@ -76,6 +76,7 @@
     <Link>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
       <AdditionalDependencies>fltMgr.lib;ntoskrnl.lib;hal.lib;BufferOverflowK.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
@@ -94,7 +95,8 @@
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <Profile>false</Profile>
       <!-- Avoid the WDK 10.0.26100 /pdbcompress path that fails with this VS 18 linker (LNK1101). -->
-      <AdditionalOptions>/osversion:10.0</AdditionalOptions>
+      <!-- /INTEGRITYCHECK bat buoc cho PsSetCreateProcessNotifyRoutineEx -->
+      <AdditionalOptions>/osversion:10.0 /INTEGRITYCHECK</AdditionalOptions>
     </Link>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>

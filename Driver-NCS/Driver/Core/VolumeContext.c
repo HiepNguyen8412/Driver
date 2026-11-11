@@ -266,26 +266,39 @@ DlpRegisterUsbVolumeName(
             __try {
                 if (NT_SUCCESS(FltGetVolumeContext(g_DlpData.FilterHandle, volume,
                                                    (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
-                    // Xác minh hai lớp (Zero-Trust): Kernel tự kiểm tra lại loại thiết bị vật lý
-                    // Ngăn chặn tuyệt đối trường hợp UserMode gửi nhầm Volume của ổ C:
+                    // Xác minh hai lớp (Zero-Trust): Kernel tự kiểm tra lại loại thiết bị vật lý ngoài PolicyMutex
+                    // (tránh giữ mutex trong lúc IOCTL storage có thể mất tới 2s).
                     LONG64 currentState = InterlockedCompareExchange64(&ctx->CombinedPolicyState, 0, 0);
                     DLP_VOLUME_TYPE volType = DLP_EXTRACT_TYPE(currentState);
-                    if (volType == DlpVolumeUnknown) {
-                        volType = DlpClassifyVolume(volume);
-                    }
-                    LONG globalEnable = InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0);
-                    LONG currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
+                    STORAGE_BUS_TYPE busType = (STORAGE_BUS_TYPE)InterlockedCompareExchange((volatile LONG*)&ctx->BusType, 0, 0);
 
-                    if (volType == DlpVolumeUsb) {
-                        DlpSetVolumeState(ctx, DlpVolumeUsb, globalEnable ? TRUE : FALSE, currentGen);
-                        DbgPrint("[DLP] XAC NHAN: Volume %ws dung la USB Storage -> ProtectionEnabled = %d\n",
-                            VolumeName, globalEnable ? 1 : 0);
-                    } else if (volType == DlpVolumeInternal) {
-                        DlpSetVolumeState(ctx, DlpVolumeInternal, FALSE, currentGen);
-                        DbgPrint("[DLP] TU CHOI: Volume %ws la o dia noi bo (Internal) -> Khong bao ve!\n", VolumeName);
+                    if (volType == DlpVolumeUnknown || busType == BusTypeUnknown) {
+                        DLP_VOLUME_TYPE detectedType = DlpClassifyVolumeWithBus(volume, &busType);
+                        if (volType == DlpVolumeUnknown) {
+                            volType = detectedType;
+                        }
+                    }
+
+                    if (busType != BusTypeUnknown) {
+                        InterlockedExchange((volatile LONG*)&ctx->BusType, (LONG)busType);
+                    }
+
+                    if (volType == DlpVolumeUsb || volType == DlpVolumeInternal) {
+                        KeWaitForSingleObject(&g_DlpData.PolicyMutex, Executive, KernelMode, FALSE, NULL);
+                        LONG currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
+                        LONG globalEnable = InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0);
+                        DlpCommitClassifiedTypeLocked(ctx, volType, currentGen, globalEnable != 0);
+                        KeReleaseMutex(&g_DlpData.PolicyMutex, FALSE);
+
+                        if (volType == DlpVolumeUsb) {
+                            DbgPrint("[DLP] XAC NHAN: Volume %ws dung la USB Storage -> ProtectionEnabled = %d\n",
+                                VolumeName, globalEnable ? 1 : 0);
+                        } else {
+                            DbgPrint("[DLP] TU CHOI: Volume %ws la o dia noi bo (Internal) -> Khong bao ve!\n", VolumeName);
+                        }
                     } else {
-                        // DlpVolumeUnknown: Không tự động gán DlpVolumeInternal khi việc xác minh chưa đủ bằng chứng
-                        DbgPrint("[DLP] CANH BAO: Volume %ws chua xac dinh duoc (Unknown) -> Giu DlpVolumeUnknown, khong tu coi la Internal!\n", VolumeName);
+                        // DlpVolumeUnknown: Không tự động gán khi việc xác minh chưa đủ bằng chứng
+                        DbgPrint("[DLP] CANH BAO: Volume %ws chua xac dinh duoc (Unknown) -> Giu DlpVolumeUnknown!\n", VolumeName);
                     }
                     FltReleaseContext(ctx);
                     ctx = NULL;
@@ -300,6 +313,19 @@ DlpRegisterUsbVolumeName(
             }
         }
     }
+}
+
+//
+// Đọc an toàn số lượng USB volume đã đăng ký dưới VolumeListLock
+//
+ULONG
+DlpGetProtectedVolumeCount(VOID)
+{
+    ULONG count;
+    ExAcquireFastMutex(&g_DlpData.VolumeListLock);
+    count = g_DlpData.ProtectedVolumeCount;
+    ExReleaseFastMutex(&g_DlpData.VolumeListLock);
+    return count;
 }
 
 //
@@ -586,6 +612,11 @@ DlpQueryStorageBusType(
         return STATUS_INVALID_PARAMETER;
     }
 
+    // IoBuildDeviceIoControlRequest dùng threaded IRP hoàn tất qua Special Kernel APC
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
+        return STATUS_INVALID_LEVEL;
+    }
+
     PDLP_STORAGE_IOCTL_CONTEXT ctx = (PDLP_STORAGE_IOCTL_CONTEXT)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         sizeof(DLP_STORAGE_IOCTL_CONTEXT),
@@ -701,12 +732,17 @@ DlpClassifyVolumeNonBlocking(
         return DlpVolumeUnknown;
     }
 
+    BOOLEAN isRemovableMedia = BooleanFlagOn(diskDeviceObject->Characteristics, FILE_REMOVABLE_MEDIA);
+
     // 1. Kiểm tra trực tiếp PDO dưới đáy Device Stack thông qua IoGetDeviceAttachmentBaseRef
     PDEVICE_OBJECT baseDev = IoGetDeviceAttachmentBaseRef(diskDeviceObject);
     if (baseDev != NULL) {
+        if (BooleanFlagOn(baseDev->Characteristics, FILE_REMOVABLE_MEDIA)) {
+            isRemovableMedia = TRUE;
+        }
         if (DlpIsUsbStorageDriver(baseDev->DriverObject)) {
             stackHasUsb = TRUE;
-        } else if (DlpIsInternalStorageDriver(baseDev->DriverObject)) {
+        } else if (!isRemovableMedia && DlpIsInternalStorageDriver(baseDev->DriverObject)) {
             stackHasInternal = TRUE;
         }
         ObDereferenceObject(baseDev);
@@ -718,13 +754,16 @@ DlpClassifyVolumeNonBlocking(
         ObReferenceObject(currentDev);
 
         while (currentDev != NULL) {
+            if (BooleanFlagOn(currentDev->Characteristics, FILE_REMOVABLE_MEDIA)) {
+                isRemovableMedia = TRUE;
+            }
             if (DlpIsUsbStorageDriver(currentDev->DriverObject)) {
                 stackHasUsb = TRUE;
                 ObDereferenceObject(currentDev);
                 break;
             }
 
-            if (DlpIsInternalStorageDriver(currentDev->DriverObject)) {
+            if (!isRemovableMedia && DlpIsInternalStorageDriver(currentDev->DriverObject)) {
                 stackHasInternal = TRUE;
             }
 
@@ -740,11 +779,55 @@ DlpClassifyVolumeNonBlocking(
         return DlpVolumeUsb;
     }
 
-    if (stackHasInternal) {
+    if (stackHasInternal && !isRemovableMedia) {
         return DlpVolumeInternal;
     }
 
     return DlpVolumeUnknown;
+}
+
+//
+// Phân loại VolumeType đầy đủ kèm trả về STORAGE_BUS_TYPE nếu truy vấn được
+//
+DLP_VOLUME_TYPE
+DlpClassifyVolumeWithBus(
+    _In_ PFLT_VOLUME Volume,
+    _Out_opt_ PSTORAGE_BUS_TYPE OutBusType
+)
+{
+    if (OutBusType != NULL) {
+        *OutBusType = BusTypeUnknown;
+    }
+
+    DLP_VOLUME_TYPE volType = DlpClassifyVolumeNonBlocking(Volume);
+    if (volType == DlpVolumeUsb) {
+        if (OutBusType != NULL) {
+            *OutBusType = BusTypeUsb;
+        }
+        return volType;
+    }
+
+    // Nếu ở PASSIVE_LEVEL, ưu tiên truy vấn BusType phần cứng thật để vừa xác định BusType
+    // vừa không phụ thuộc hoàn toàn vào tên driver.
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled()) {
+        PDEVICE_OBJECT diskDeviceObject = NULL;
+        if (NT_SUCCESS(FltGetDiskDeviceObject(Volume, &diskDeviceObject)) && diskDeviceObject != NULL) {
+            STORAGE_BUS_TYPE busType = BusTypeUnknown;
+            if (NT_SUCCESS(DlpQueryStorageBusType(diskDeviceObject, &busType)) && busType != BusTypeUnknown) {
+                if (OutBusType != NULL) {
+                    *OutBusType = busType;
+                }
+                if (busType == BusTypeUsb) {
+                    volType = DlpVolumeUsb;
+                } else {
+                    volType = DlpVolumeInternal;
+                }
+            }
+            ObDereferenceObject(diskDeviceObject);
+        }
+    }
+
+    return volType;
 }
 
 //
@@ -755,30 +838,7 @@ DlpClassifyVolume(
     _In_ PFLT_VOLUME Volume
 )
 {
-    DLP_VOLUME_TYPE volType = DlpClassifyVolumeNonBlocking(Volume);
-    if (volType != DlpVolumeUnknown) {
-        return volType;
-    }
-
-    // Bước 3: Nếu Stack Inspection chưa phân loại được và đang chạy ở PASSIVE_LEVEL ngoài InstanceSetup,
-    // gửi truy vấn StorageDeviceProperty (BusType) để phân định chính xác tuyệt đối
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        PDEVICE_OBJECT diskDeviceObject = NULL;
-        if (NT_SUCCESS(FltGetDiskDeviceObject(Volume, &diskDeviceObject)) && diskDeviceObject != NULL) {
-            STORAGE_BUS_TYPE busType = BusTypeUnknown;
-            if (NT_SUCCESS(DlpQueryStorageBusType(diskDeviceObject, &busType))) {
-                if (busType == BusTypeUsb) {
-                    volType = DlpVolumeUsb;
-                } else if (busType != BusTypeUnknown) {
-                    // Mọi BusType phần cứng không phải USB (SATA, NVMe, SAS, RAID, SCSI, Virtual, Spaces...) đều là Ổ nội bộ
-                    volType = DlpVolumeInternal;
-                }
-            }
-            ObDereferenceObject(diskDeviceObject);
-        }
-    }
-
-    return volType;
+    return DlpClassifyVolumeWithBus(Volume, NULL);
 }
 
 //
@@ -940,6 +1000,7 @@ DlpQueueClassificationWorkerIfUnknown(
     PDEVICE_OBJECT diskDev = NULL;
     NTSTATUS status = FltGetDiskDeviceObject(FltObjects->Volume, &diskDev);
     if (!NT_SUCCESS(status) || diskDev == NULL) {
+        InterlockedIncrement(&VolCtx->ClassificationRetries);
         InterlockedExchange(&VolCtx->ClassificationPending, 0);
         return;
     }
@@ -1013,7 +1074,6 @@ DlpInstanceSetup(
 )
 {
     UNREFERENCED_PARAMETER(Flags);
-    UNREFERENCED_PARAMETER(VolumeDeviceType);
     UNREFERENCED_PARAMETER(VolumeFilesystemType);
 
     NTSTATUS status;
@@ -1037,45 +1097,50 @@ DlpInstanceSetup(
     }
 
     RtlZeroMemory(volContext, USB_VOLUME_CONTEXT_SIZE);
-    ExInitializeFastMutex(&volContext->Lock);
 
     // Lấy tên volume an toàn từ UNICODE_STRING để phục vụ logging và so khớp
     UCHAR volPropBuffer[sizeof(FLT_VOLUME_PROPERTIES) + 512];
     PFLT_VOLUME_PROPERTIES volProp = (PFLT_VOLUME_PROPERTIES)volPropBuffer;
     ULONG lenRet = 0;
-    if (NT_SUCCESS(FltGetVolumeProperties(FltObjects->Volume, volProp, sizeof(volPropBuffer), &lenRet)) &&
-        volProp->RealDeviceName.Buffer != NULL &&
-        volProp->RealDeviceName.Length != 0) {
-        
-        ULONG charsToCopy = volProp->RealDeviceName.Length / sizeof(WCHAR);
-        const ULONG maxChars = (sizeof(volContext->VolumeName) / sizeof(WCHAR)) - 1;
-        if (charsToCopy > maxChars) {
-            charsToCopy = maxChars;
+    BOOLEAN gotVolProps = FALSE;
+    RtlZeroMemory(volPropBuffer, sizeof(volPropBuffer));
+
+    if (NT_SUCCESS(FltGetVolumeProperties(FltObjects->Volume, volProp, sizeof(volPropBuffer), &lenRet))) {
+        gotVolProps = TRUE;
+        if (volProp->RealDeviceName.Buffer != NULL && volProp->RealDeviceName.Length != 0) {
+            ULONG charsToCopy = volProp->RealDeviceName.Length / sizeof(WCHAR);
+            const ULONG maxChars = (sizeof(volContext->VolumeName) / sizeof(WCHAR)) - 1;
+            if (charsToCopy > maxChars) {
+                charsToCopy = maxChars;
+            }
+            RtlCopyMemory(volContext->VolumeName, volProp->RealDeviceName.Buffer, charsToCopy * sizeof(WCHAR));
+            volContext->VolumeName[charsToCopy] = L'\0';
         }
-        RtlCopyMemory(volContext->VolumeName, volProp->RealDeviceName.Buffer, charsToCopy * sizeof(WCHAR));
-        volContext->VolumeName[charsToCopy] = L'\0';
     }
 
     //
     // Phân loại an toàn tuyệt đối trong InstanceSetupCallback:
     // TUYỆT ĐỐI KHÔNG gọi FltGetDiskDeviceObject() tại đây theo chuẩn WDK
     // (vì storage stack có thể chưa khởi tạo xong, dễ gây deadlock/BSOD).
-    // Thay vào đó, phân loại an toàn dựa trên System Volume Name và thuộc tính thiết bị:
+    // Không tin tưởng mù quáng vào danh sách tên do UserMode gửi (Zero-Trust).
     //
+    DEVICE_TYPE effDeviceType = gotVolProps ? volProp->DeviceType : VolumeDeviceType;
+
     if (g_DlpData.SystemVolumeVerified &&
         volContext->VolumeName[0] != L'\0' &&
         _wcsicmp(volContext->VolumeName, g_DlpData.SystemVolumeName) == 0) {
-        // 1. Khớp chính xác với System Volume (\SystemRoot, C:) -> Xác minh 100% Ổ nội bộ
+        // 1. Khớp chính xác với System Volume (\SystemRoot -> \Device\HarddiskVolumeX) -> 100% Ổ nội bộ
         volType = DlpVolumeInternal;
-    } else if (volProp->DeviceType == FILE_DEVICE_CD_ROM ||
-               volProp->DeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM) {
-        // 2. Thiết bị CD-ROM hoặc Network File System -> Ổ nội bộ / mạng
+    } else if (VolumeDeviceType == FILE_DEVICE_CD_ROM_FILE_SYSTEM ||
+               VolumeDeviceType == FILE_DEVICE_CD_ROM ||
+               VolumeDeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM ||
+               effDeviceType == FILE_DEVICE_CD_ROM_FILE_SYSTEM ||
+               effDeviceType == FILE_DEVICE_CD_ROM ||
+               effDeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM) {
+        // 2. Thiết bị CD-ROM/ISO hoặc Network File System -> Ổ nội bộ / mạng
         volType = DlpVolumeInternal;
-    } else if (DlpIsVolumeNameProtected(volContext->VolumeName)) {
-        // 3. Khớp tên thiết bị USB đã được đăng ký từ UserMode
-        volType = DlpVolumeUsb;
     } else {
-        // 4. Mặc định giữ an toàn DlpVolumeUnknown (Unverified).
+        // 3. Zero-Trust: Mọi ổ đĩa khác giữ nguyên DlpVolumeUnknown (Unverified) tại InstanceSetup.
         // Quá trình phân loại phần cứng (FltGetDiskDeviceObject / IOCTL) sẽ được thực hiện
         // hợp lệ tại I/O callback đầu tiên (DlpPreCreate).
         volType = DlpVolumeUnknown;
