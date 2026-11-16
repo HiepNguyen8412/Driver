@@ -33,12 +33,18 @@
     <ClCompile Include="Features\ExecutionControl\ExecutionControl.c">
       <Filter>Features\ExecutionControl</Filter>
     </ClCompile>
+    <ClCompile Include="Features\ExecutionControl\ScriptHostGuard.c">
+      <Filter>Features\ExecutionControl</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Core\DlpDriver.h">
       <Filter>Core</Filter>
     </ClInclude>
     <ClInclude Include="..\Common\DlpCommon.h" />
+    <ClInclude Include="Features\ExecutionControl\ScriptHostGuard.h">
+      <Filter>Features\ExecutionControl</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Inf Include="DlpMinifilter.inf">

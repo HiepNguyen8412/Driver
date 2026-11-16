@@ -16,8 +16,8 @@
     <Configuration>Debug</Configuration>
     <Platform Condition="'$(Platform)' == ''">x64</Platform>
     <RootNamespace>DlpMinifilter</RootNamespace>
+    <!-- May chi cai WDK 10.0.26100.0 (khong co WDK 28000/km) va task assembly VS 17.0. -->
     <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
-    <!-- This machine has WDK 10.0.26100 task assemblies for VS 17 only. -->
     <VisualStudioVersion>17.0</VisualStudioVersion>
     <DriverType>MiniFilter</DriverType>
     <DriverTargetPlatform>Desktop</DriverTargetPlatform>
@@ -70,6 +70,8 @@
     <ClCompile>
       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- Mã nguồn và chú thích tiếng Việt đều được lưu theo UTF-8. -->
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <WarningLevel>Level3</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
@@ -86,6 +88,8 @@
     <ClCompile>
       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- Mã nguồn và chú thích tiếng Việt đều được lưu theo UTF-8. -->
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <WarningLevel>Level3</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
     </ClCompile>
@@ -95,8 +99,8 @@
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <Profile>false</Profile>
       <!-- Avoid the WDK 10.0.26100 /pdbcompress path that fails with this VS 18 linker (LNK1101). -->
-      <!-- /INTEGRITYCHECK bat buoc cho PsSetCreateProcessNotifyRoutineEx -->
-      <AdditionalOptions>/osversion:10.0 /INTEGRITYCHECK</AdditionalOptions>
+      <!-- Cho phép đăng ký callback tạo tiến trình; không dùng nhị phân chưa ký số. -->
+      <AdditionalOptions>/osversion:10.0 /INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
@@ -108,6 +112,7 @@
   <ItemGroup>
     <ClInclude Include="..\Common\DlpCommon.h" />
     <ClInclude Include="Core\DlpDriver.h" />
+    <ClInclude Include="Features\ExecutionControl\ScriptHostGuard.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Core\Communication.c" />
@@ -115,6 +120,7 @@
     <ClCompile Include="Core\VolumeContext.c" />
     <ClCompile Include="Features\DataLeak\FileFilter.c" />
     <ClCompile Include="Features\ExecutionControl\ExecutionControl.c" />
+    <ClCompile Include="Features\ExecutionControl\ScriptHostGuard.c" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="DlpMinifilter.inf" />

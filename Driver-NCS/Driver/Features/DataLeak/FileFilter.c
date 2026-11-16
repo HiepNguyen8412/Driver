@@ -141,6 +141,18 @@ DlpPreCreate(
         }
     }
 
+    //
+    // Feature 2 (V3.3): Script Host Guard
+    // Kiểm tra và ngăn chặn các Script Host (cmd.exe, powershell.exe, wscript.exe...)
+    // mở file script trên USB để thực thi.
+    //
+    {
+        FLT_PREOP_CALLBACK_STATUS scriptStatus = DlpScriptHostGuardPreCreate(Data, FltObjects);
+        if (scriptStatus == FLT_PREOP_COMPLETE) {
+            return FLT_PREOP_COMPLETE;
+        }
+    }
+
     if (!DlpPolicyApplies(FltObjects)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }

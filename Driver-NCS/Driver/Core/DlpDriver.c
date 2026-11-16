@@ -362,6 +362,7 @@ DlpFilterUnload(
     _In_ FLT_FILTER_UNLOAD_FLAGS Flags
 )
 {
+    // Đây là đường unload do Filter Manager yêu cầu; gỡ callback trước khi giải phóng code.
     UNREFERENCED_PARAMETER(Flags);
 
     DbgPrint("[DLP] Dang go bo USB DLP Minifilter Driver...\n");

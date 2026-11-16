@@ -6,106 +6,137 @@
 //
 // Tên Communication Port để giao tiếp Kernel-User
 //
-#define DLP_PORT_NAME                   L"\\DlpFilterPort"
+#define DLP_PORT_NAME L"\\DlpFilterPort"
 
 //
 // Altitude của Minifilter trong nhóm Content Screener / Activity Monitor
 //
-#define DLP_MINIFILTER_ALTITUDE         L"370050"
+#define DLP_MINIFILTER_ALTITUDE L"370050"
 
 //
-// Giới hạn thất bại Rollback trước khi tự động khóa toàn bộ Volume thành READ-ONLY
+// Giới hạn thất bại Rollback trước khi tự động khóa toàn bộ Volume thành
+// READ-ONLY
 //
-#define DLP_MAX_ROLLBACK_FAILURES       2
+#define DLP_MAX_ROLLBACK_FAILURES 2
 
 //
 // Định nghĩa các loại thông điệp từ Driver gửi lên User-Mode
 //
 typedef enum _DLP_NOTIFICATION_TYPE {
-    DlpNotifyFileBlocked = 1,       // Phát hiện và chặn tạo/ghi file mới thành công
-    DlpNotifyRollbackFailed,        // Rollback thất bại (Nguy cơ rò rỉ dữ liệu)
-    DlpNotifyVolumeLockedReadOnly,  // Volume bị khóa thành Read-Only do đạt ngưỡng lỗi
-    DlpNotifyAvActionAllowed,       // Tiến trình AV thực hiện thao tác được phê duyệt
-    DlpNotifyExecBlocked            // Feature 2: Chặn thực thi tiến trình có image trên USB
+  DlpNotifyFileBlocked = 1, // Phát hiện và chặn tạo/ghi file mới thành công
+  DlpNotifyRollbackFailed,  // Rollback thất bại (Nguy cơ rò rỉ dữ liệu)
+  DlpNotifyVolumeLockedReadOnly, // Volume bị khóa thành Read-Only do đạt ngưỡng
+                                 // lỗi
+  DlpNotifyAvActionAllowed, // Tiến trình AV thực hiện thao tác được phê duyệt
+  DlpNotifyExecBlocked // Feature 2: Chặn thực thi tiến trình có image trên USB
 } DLP_NOTIFICATION_TYPE;
 
 //
 // Cấu trúc gói tin thông báo từ Kernel gửi ra User-Mode
 //
 typedef struct _DLP_NOTIFICATION_MSG {
-    DLP_NOTIFICATION_TYPE Type;
-    ULONG ProcessId;
-    WCHAR ProcessImageName[260];
-    WCHAR TargetFilePath[512];
-    LARGE_INTEGER Timestamp;
-    NTSTATUS FinalStatus;
+  DLP_NOTIFICATION_TYPE Type;
+  ULONG ProcessId;
+  WCHAR ProcessImageName[260];
+  WCHAR TargetFilePath[512];
+  LARGE_INTEGER Timestamp;
+  NTSTATUS FinalStatus;
 } DLP_NOTIFICATION_MSG, *PDLP_NOTIFICATION_MSG;
 
 //
 // Định nghĩa các lệnh từ User-Mode gửi xuống Driver
 //
 typedef enum _DLP_COMMAND_TYPE {
-    DlpCmdSetPolicy = 3,            // Cập nhật cấu hình bảo vệ (Bật/Tắt, Chế độ mở file)
-    DlpCmdRegisterUsbVolume = 4,    // Đăng ký Volume USB từ UserMode xuống Kernel
-    DlpCmdQueryVolumeStatus = 5,    // Truy vấn trạng thái chi tiết của Volume trong Kernel
-    DlpCmdSetExecutionPolicy = 6,   // Feature 2: Bật/Tắt chính sách chặn thực thi USB
-    DlpCmdQueryExecutionPolicy = 7  // Feature 2: Truy vấn trạng thái chính sách chặn thực thi USB
+  DlpCmdSetPolicy = 3, // Cập nhật cấu hình bảo vệ (Bật/Tắt, Chế độ mở file)
+  DlpCmdRegisterUsbVolume = 4, // Đăng ký Volume USB từ UserMode xuống Kernel
+  DlpCmdQueryVolumeStatus =
+      5, // Truy vấn trạng thái chi tiết của Volume trong Kernel
+  DlpCmdSetExecutionPolicy =
+      6, // Feature 2: Bật/Tắt chính sách chặn thực thi USB
+  DlpCmdQueryExecutionPolicy =
+      7, // Feature 2: Truy vấn trạng thái chính sách chặn thực thi USB
+  DlpCmdQueryGlobalPolicy = 8 // Feature 1: chỉ đọc trạng thái Kernel, không tự
+                              // bật lại khi GUI kết nối
 } DLP_COMMAND_TYPE;
 
 //
 // Thông tin trạng thái và bộ đếm vi mô của Volume trong Kernel
 //
 typedef struct _DLP_VOLUME_STATUS_INFO {
-    WCHAR VolumeDeviceName[64];
-    ULONG BusType;                  // STORAGE_BUS_TYPE (BusTypeUsb = 7, etc.)
-    ULONG KernelVolumeType;         // DLP_VOLUME_TYPE (0=Unknown, 1=Internal, 2=Usb)
-    BOOLEAN ProtectionEnabled;      // TRUE = ON, FALSE = OFF
-    LONG PolicyGeneration;          // Thế hệ chính sách hiện hành
-    LONG PreCreateCalls;            // Số lần DlpPreCreate đã gọi
-    LONG PreWriteCalls;             // Số lần DlpPreWrite đã gọi
-    LONG DeniedWrites;              // Số lần thao tác ghi bị chặn (Write Protected)
-    LONG PostCreateCalls;           // Số lần DlpPostCreate đã gọi trên volume
-    LONG DeniedOpens;               // Số lần mở file bị chặn trong PreCreate/PostCreate (Lockdown Lớp 1)
-    LONG DeniedReads;               // Số lần đọc dữ liệu bị chặn trong PreRead (Lockdown Lớp 2)
+  WCHAR VolumeDeviceName[64];
+  ULONG BusType;             // STORAGE_BUS_TYPE (BusTypeUsb = 7, etc.)
+  ULONG KernelVolumeType;    // DLP_VOLUME_TYPE (0=Unknown, 1=Internal, 2=Usb)
+  BOOLEAN ProtectionEnabled; // TRUE = ON, FALSE = OFF
+  LONG PolicyGeneration;     // Thế hệ chính sách hiện hành
+  LONG PreCreateCalls;       // Số lần DlpPreCreate đã gọi
+  LONG PreWriteCalls;        // Số lần DlpPreWrite đã gọi
+  LONG DeniedWrites;         // Số lần thao tác ghi bị chặn (Write Protected)
+  LONG PostCreateCalls;      // Số lần DlpPostCreate đã gọi trên volume
+  LONG DeniedOpens; // Số lần mở file bị chặn trong PreCreate/PostCreate
+                    // (Lockdown Lớp 1)
+  LONG DeniedReads; // Số lần đọc dữ liệu bị chặn trong PreRead (Lockdown Lớp 2)
 } DLP_VOLUME_STATUS_INFO, *PDLP_VOLUME_STATUS_INFO;
 
 //
 // Cấu trúc lệnh từ User-Mode gửi xuống Kernel
 //
 typedef struct _DLP_COMMAND_MSG {
-    DLP_COMMAND_TYPE Command;
-    ULONG TargetPid;
-    BOOLEAN EnableDlpBlocking;      // Bật/Tắt tính năng (Feature 1 hoặc Feature 2 tùy theo Command)
-    BOOLEAN BlockFileOpen;          // Feature 1: Luôn FALSE (Total Lockdown đã bỏ); Feature 2 (DlpCmdSetExecutionPolicy): Strict Mode (chặn Unknown)
-    WCHAR VolumeDeviceName[64];     // Tên Volume vật lý (vd: \Device\HarddiskVolume3)
+  DLP_COMMAND_TYPE Command;
+  ULONG TargetPid;
+  BOOLEAN EnableDlpBlocking; // Bật/Tắt tính năng (Feature 1 hoặc Feature 2 tùy
+                             // theo Command)
+  BOOLEAN
+      BlockFileOpen; // Feature 1: Luôn FALSE (Total Lockdown đã bỏ); Feature 2
+                     // (DlpCmdSetExecutionPolicy): Strict Mode (chặn Unknown)
+  WCHAR VolumeDeviceName[64]; // Tên Volume vật lý (vd: \Device\HarddiskVolume3)
 } DLP_COMMAND_MSG, *PDLP_COMMAND_MSG;
 
 //
 // Cấu trúc phản hồi từ Driver về User-Mode
 //
 typedef struct _DLP_COMMAND_REPLY {
-    NTSTATUS Status;
-    ULONG ActiveUsbVolumesCount;
-    BOOLEAN IsCurrentVolumeLocked;
-    DLP_VOLUME_STATUS_INFO VolumeStatus; // Trả về thông tin chi tiết khi gọi DlpCmdQueryVolumeStatus
+  NTSTATUS Status;
+  ULONG ActiveUsbVolumesCount;
+  BOOLEAN IsCurrentVolumeLocked; // Lệnh 8 sử dụng trường này để trả trạng thái
+                                 // bật/tắt Read-Only toàn cục
+  DLP_VOLUME_STATUS_INFO
+      VolumeStatus; // Trả về thông tin chi tiết khi gọi DlpCmdQueryVolumeStatus
 } DLP_COMMAND_REPLY, *PDLP_COMMAND_REPLY;
 
 //
-// Cấu trúc phản hồi chính sách thực thi cho Feature 2
+// Cấu trúc phản hồi chính sách thực thi cho Feature 2 (Unified Execution
+// Protection)
 //
+//
+// Cấu trúc phản hồi chính sách thực thi cho Feature 2 (Unified Execution Protection)
+// Hỗ trợ tương thích ngược nhị phân hai phiên bản:
+// - V1 (V3.1 Legacy): 12 bytes
+// - V2 (V3.3 Unified): 16 bytes
+//
+#define DLP_EXECUTION_POLICY_REPLY_V1_SIZE   12
+#define DLP_EXECUTION_POLICY_REPLY_V2_SIZE   16
+
+typedef struct _DLP_EXECUTION_POLICY_REPLY_V1 {
+    NTSTATUS Status;
+    BOOLEAN Enabled;
+    UCHAR Reserved[3];       // Reserved[0]: StrictModeActive (0/1), Reserved[1]: SystemVolumeVerified (0/1)
+    LONG DeniedProcessCount; // Số lượt chặn PE Process (.exe, .com)
+} DLP_EXECUTION_POLICY_REPLY_V1, *PDLP_EXECUTION_POLICY_REPLY_V1;
+
 typedef struct _DLP_EXECUTION_POLICY_REPLY {
     NTSTATUS Status;
     BOOLEAN Enabled;
-    UCHAR Reserved[3];              // Reserved[0]: StrictModeActive (0/1), Reserved[1]: SystemVolumeVerified (0/1)
-    LONG DeniedProcessCount;
+    UCHAR Reserved[3];       // Reserved[0]: StrictModeActive (0/1), Reserved[1]: SystemVolumeVerified (0/1), Reserved[2]: ScriptGuardActive (0/1)
+    LONG DeniedProcessCount; // Số lượt chặn PE Process (.exe, .com)
+    LONG DeniedScriptCount;  // V3.3: Số lượt chặn Script Host (.bat, .cmd, .ps1, .vbs...)
 } DLP_EXECUTION_POLICY_REPLY, *PDLP_EXECUTION_POLICY_REPLY;
 
 #ifndef FIELD_OFFSET
-#define FIELD_OFFSET(type, field) ((LONG)(LONG_PTR)&(((type *)0)->field))
+#define FIELD_OFFSET(type, field) ((LONG)(LONG_PTR) & (((type *)0)->field))
 #endif
 
 #ifndef C_ASSERT
-#define C_ASSERT(e) typedef char __C_ASSERT__[(e)?1:-1]
+#define C_ASSERT(e) typedef char __C_ASSERT__[(e) ? 1 : -1]
 #endif
 
 //
@@ -118,6 +149,9 @@ C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, ProtectionEnabled) == 136);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, PolicyGeneration) == 140);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, DeniedOpens) == 160);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, DeniedReads) == 164);
-C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY) == 12);
+C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY_V1) == 12);
+C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY) == 16);
+C_ASSERT(FIELD_OFFSET(DLP_EXECUTION_POLICY_REPLY, DeniedProcessCount) == 8);
+C_ASSERT(FIELD_OFFSET(DLP_EXECUTION_POLICY_REPLY, DeniedScriptCount) == 12);
 
 #endif // _DLP_COMMON_H_
