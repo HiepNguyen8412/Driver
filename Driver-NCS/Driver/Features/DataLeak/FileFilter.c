@@ -6,6 +6,22 @@
 // handles to guarantee that their writable mappings are not granted.
 
 static BOOLEAN
+DlpPolicyAppliesFromContext(
+    _In_ PUSB_VOLUME_CONTEXT Ctx
+)
+{
+    LONG64 state = InterlockedCompareExchange64(
+        &Ctx->CombinedPolicyState,
+        0,
+        0
+    );
+
+    DLP_VOLUME_TYPE type = DLP_EXTRACT_TYPE(state);
+    BOOLEAN enabled = (((ULONG)state & DLP_VOL_PROT_ENABLED) != 0);
+    return (type == DlpVolumeUsb) && enabled;
+}
+
+static BOOLEAN
 DlpPolicyApplies(
     _In_ PCFLT_RELATED_OBJECTS FltObjects
 )
@@ -22,18 +38,24 @@ DlpPolicyApplies(
         return FALSE;
     }
 
-    LONG64 state = InterlockedCompareExchange64(
-        &ctx->CombinedPolicyState,
-        0,
-        0
-    );
-
-    DLP_VOLUME_TYPE type = DLP_EXTRACT_TYPE(state);
-    BOOLEAN enabled = (((ULONG)state & DLP_VOL_PROT_ENABLED) != 0);
-    BOOLEAN protect = (type == DlpVolumeUsb) && enabled;
-
+    BOOLEAN protect = DlpPolicyAppliesFromContext(ctx);
     FltReleaseContext(ctx);
     return protect;
+}
+
+static FLT_PREOP_CALLBACK_STATUS
+DlpDenyWithContext(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_opt_ PUSB_VOLUME_CONTEXT Ctx
+)
+{
+    if (Ctx != NULL) {
+        InterlockedIncrement(&Ctx->DeniedWrites);
+    }
+
+    Data->IoStatus.Status = STATUS_MEDIA_WRITE_PROTECTED;
+    Data->IoStatus.Information = 0;
+    return FLT_PREOP_COMPLETE;
 }
 
 static FLT_PREOP_CALLBACK_STATUS
@@ -110,6 +132,103 @@ DlpF5CompleteDenied(_Inout_ PFLT_CALLBACK_DATA Data)
     return FLT_PREOP_COMPLETE;
 }
 
+static BOOLEAN
+DlpIsMutatingFsctl(_In_ ULONG Fsctl)
+{
+    // Mọi FSCTL yêu cầu FILE_WRITE_ACCESS (bits 14..15) đều là thao tác ghi/sửa.
+    if (((Fsctl >> 14) & FILE_WRITE_ACCESS) != 0) {
+        return TRUE;
+    }
+
+    switch (Fsctl) {
+    case FSCTL_SET_ZERO_DATA:
+    case FSCTL_SET_SPARSE:
+    case FSCTL_SET_COMPRESSION:
+    case FSCTL_SET_REPARSE_POINT:
+#ifdef FSCTL_SET_REPARSE_POINT_EX
+    case FSCTL_SET_REPARSE_POINT_EX:
+#endif
+    case FSCTL_DELETE_REPARSE_POINT:
+    case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
+#ifdef FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX
+    case FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX:
+#endif
+    case FSCTL_OFFLOAD_WRITE:
+#ifdef FSCTL_FILE_LEVEL_TRIM
+    case FSCTL_FILE_LEVEL_TRIM:
+#endif
+#ifdef FSCTL_SHUFFLE_FILE
+    case FSCTL_SHUFFLE_FILE:
+#endif
+#ifdef FSCTL_REARRANGE_FILE
+    case FSCTL_REARRANGE_FILE:
+#endif
+#ifdef FSCTL_GHOST_FILE_EXTENTS
+    case FSCTL_GHOST_FILE_EXTENTS:
+#endif
+    case FSCTL_SET_OBJECT_ID:
+    case FSCTL_SET_OBJECT_ID_EXTENDED:
+    case FSCTL_CREATE_OR_GET_OBJECT_ID:
+    case FSCTL_DELETE_OBJECT_ID:
+    case FSCTL_SET_ENCRYPTION:
+    case FSCTL_WRITE_RAW_ENCRYPTED:
+    case FSCTL_MOVE_FILE:
+#ifdef FSCTL_SET_EXTERNAL_BACKING
+    case FSCTL_SET_EXTERNAL_BACKING:
+#endif
+#ifdef FSCTL_DELETE_EXTERNAL_BACKING
+    case FSCTL_DELETE_EXTERNAL_BACKING:
+#endif
+#ifdef FSCTL_SPARSE_OVERALLOCATE
+    case FSCTL_SPARSE_OVERALLOCATE:
+#endif
+    case FSCTL_LOCK_VOLUME:
+    case FSCTL_DISMOUNT_VOLUME:
+    case FSCTL_MARK_VOLUME_DIRTY:
+    case FSCTL_EXTEND_VOLUME:
+#ifdef FSCTL_SHRINK_VOLUME
+    case FSCTL_SHRINK_VOLUME:
+#endif
+#ifdef FSCTL_SET_PERSISTENT_VOLUME_STATE
+    case FSCTL_SET_PERSISTENT_VOLUME_STATE:
+#endif
+    case FSCTL_CREATE_USN_JOURNAL:
+    case FSCTL_DELETE_USN_JOURNAL:
+    case FSCTL_WRITE_USN_CLOSE_RECORD:
+#ifdef FSCTL_WRITE_USN_REASON
+    case FSCTL_WRITE_USN_REASON:
+#endif
+    case FSCTL_MARK_HANDLE:
+#ifdef FSCTL_SET_SHORT_NAME_BEHAVIOR
+    case FSCTL_SET_SHORT_NAME_BEHAVIOR:
+#endif
+#ifdef FSCTL_SET_DEFECT_MANAGEMENT
+    case FSCTL_SET_DEFECT_MANAGEMENT:
+#endif
+#ifdef FSCTL_SET_INTEGRITY_INFORMATION
+    case FSCTL_SET_INTEGRITY_INFORMATION:
+#endif
+#ifdef FSCTL_SET_INTEGRITY_INFORMATION_EX
+    case FSCTL_SET_INTEGRITY_INFORMATION_EX:
+#endif
+#ifdef FSCTL_REPAIR_COPIES
+    case FSCTL_REPAIR_COPIES:
+#endif
+#ifdef FSCTL_CLEAN_VOLUME_METADATA
+    case FSCTL_CLEAN_VOLUME_METADATA:
+#endif
+#ifdef FSCTL_REFS_DEALLOCATE_RANGES
+    case FSCTL_REFS_DEALLOCATE_RANGES:
+#endif
+#ifdef FSCTL_REFS_DEALLOCATE_RANGES_EX
+    case FSCTL_REFS_DEALLOCATE_RANGES_EX:
+#endif
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 FLT_PREOP_CALLBACK_STATUS
 DlpPreCreate(
     _Inout_ PFLT_CALLBACK_DATA Data,
@@ -119,6 +238,7 @@ DlpPreCreate(
     ULONG options, disposition;
     ACCESS_MASK desiredAccess;
     PIO_SECURITY_CONTEXT securityContext;
+    PUSB_VOLUME_CONTEXT volCtx = NULL;
 
     *CompletionContext = NULL;
 
@@ -129,7 +249,6 @@ DlpPreCreate(
     // TUYỆT ĐỐI không gọi storage IOCTL đồng bộ chờ lâu trong PreCreate để tránh reentrancy và làm treo (stall) ứng dụng.
     //
     if (KeGetCurrentIrql() <= APC_LEVEL) {
-        PUSB_VOLUME_CONTEXT volCtx = NULL;
         if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&volCtx)) && volCtx != NULL) {
             LONG64 state = InterlockedCompareExchange64(&volCtx->CombinedPolicyState, 0, 0);
             if (DLP_EXTRACT_TYPE(state) == DlpVolumeUnknown) {
@@ -139,61 +258,77 @@ DlpPreCreate(
                         InterlockedCompareExchange((volatile LONG*)&volCtx->BusType, (LONG)BusTypeUsb, 0);
                     }
 
-                    KeWaitForSingleObject(&g_DlpData.PolicyMutex, Executive, KernelMode, FALSE, NULL);
-                    LONG currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
-                    BOOLEAN masterEnabled = (InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0) != 0);
-                    DlpCommitClassifiedTypeLocked(volCtx, fastType, currentGen, masterEnabled);
-                    KeReleaseMutex(&g_DlpData.PolicyMutex, FALSE);
+                    if (KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled()) {
+                        KeWaitForSingleObject(&g_DlpData.PolicyMutex, Executive, KernelMode, FALSE, NULL);
+                        LONG currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
+                        BOOLEAN masterEnabled = (InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0) != 0);
+                        DlpCommitClassifiedTypeLocked(volCtx, fastType, currentGen, masterEnabled);
+                        KeReleaseMutex(&g_DlpData.PolicyMutex, FALSE);
+                    }
                 }
             }
             // Tu dong phan loai F5 ngay lan I/O dau tien, ke ca F5 Disabled.
             // Work item chi truy van PnP/Storage o system thread; khong doi
             // IOCTL hay thay doi che do F5 trong PreCreate.
             DlpQueueClassificationWorkerIfUnknown(FltObjects, volCtx);
-            FltReleaseContext(volCtx);
         }
     }
 
+    // Cổng 1 (F5): Whitelist thiết bị USB ở cửa vào
     if (DlpF5ShouldDeny(Data, FltObjects)) {
+        if (volCtx != NULL) {
+            FltReleaseContext(volCtx);
+        }
         return DlpF5CompleteDenied(Data);
     }
 
+    // Cổng 2 (F1): Chống ghi USB phải chạy TRƯỚC ScriptHostGuard (F2) để thao tác
+    // tạo/ghi/xóa file script (vd: echo > E:\a.bat, del E:\a.ps1) trả về đúng
+    // STATUS_MEDIA_WRITE_PROTECTED và cập nhật đúng DeniedWrites/DlpNotifyFileBlocked.
+    BOOLEAN policyApplies = (volCtx != NULL)
+        ? DlpPolicyAppliesFromContext(volCtx)
+        : DlpPolicyApplies(FltObjects);
+
+    if (policyApplies) {
+        if (volCtx != NULL) {
+            InterlockedIncrement(&volCtx->PreCreateCalls);
+        }
+
+        options = Data->Iopb->Parameters.Create.Options;
+        disposition = (options >> 24) & 0xFF;
+        securityContext = Data->Iopb->Parameters.Create.SecurityContext;
+        desiredAccess = securityContext ? securityContext->DesiredAccess : MAXIMUM_ALLOWED;
+
+        // Only FILE_OPEN guarantees this create won't create/truncate/supersede.
+        // FILE_OPEN_IF is intentionally denied even when the file already exists.
+        if (disposition != FILE_OPEN || (options & FILE_DELETE_ON_CLOSE) != 0 ||
+            DlpRequestsWriteAccess(desiredAccess)) {
+            DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
+            FLT_PREOP_CALLBACK_STATUS denyStatus = (volCtx != NULL)
+                ? DlpDenyWithContext(Data, volCtx)
+                : DlpDeny(Data, FltObjects);
+            if (volCtx != NULL) {
+                FltReleaseContext(volCtx);
+            }
+            return denyStatus;
+        }
+    }
+
+    if (volCtx != NULL) {
+        FltReleaseContext(volCtx);
+        volCtx = NULL;
+    }
+
     //
-    // Feature 2 (V3.3): Script Host Guard
+    // Cổng 3 (Feature 2 - V3.3): Script Host Guard
     // Kiểm tra và ngăn chặn các Script Host (cmd.exe, powershell.exe, wscript.exe...)
-    // mở file script trên USB để thực thi.
+    // mở file script chỉ đọc/thực thi trên USB.
     //
     {
         FLT_PREOP_CALLBACK_STATUS scriptStatus = DlpScriptHostGuardPreCreate(Data, FltObjects);
         if (scriptStatus == FLT_PREOP_COMPLETE) {
             return FLT_PREOP_COMPLETE;
         }
-    }
-
-    if (!DlpPolicyApplies(FltObjects)) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    // Ghi nhận telemetry counter cuộc gọi Create trên volume USB được bảo vệ
-    {
-        PUSB_VOLUME_CONTEXT ctx = NULL;
-        if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
-            InterlockedIncrement(&ctx->PreCreateCalls);
-            FltReleaseContext(ctx);
-        }
-    }
-
-    options = Data->Iopb->Parameters.Create.Options;
-    disposition = (options >> 24) & 0xFF;
-    securityContext = Data->Iopb->Parameters.Create.SecurityContext;
-    desiredAccess = securityContext ? securityContext->DesiredAccess : MAXIMUM_ALLOWED;
-
-    // Only FILE_OPEN guarantees this create won't create/truncate/supersede.
-    // FILE_OPEN_IF is intentionally denied even when the file already exists.
-    if (disposition != FILE_OPEN || (options & FILE_DELETE_ON_CLOSE) != 0 ||
-        DlpRequestsWriteAccess(desiredAccess)) {
-        DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
-        return DlpDeny(Data, FltObjects);
     }
 
     //
@@ -247,6 +382,11 @@ DlpPreWrite(
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
+    // Chặn Fast I/O trước khi ghi nhận telemetry để tránh đếm trùng với đường IRP
+    if (FLT_IS_FASTIO_OPERATION(Data)) {
+        return FLT_PREOP_DISALLOW_FASTIO;
+    }
+
     // Ghi nhận telemetry counter cuộc gọi Write trên volume USB được bảo vệ
     {
         PUSB_VOLUME_CONTEXT ctx = NULL;
@@ -256,9 +396,6 @@ DlpPreWrite(
         }
     }
 
-    if (FLT_IS_FASTIO_OPERATION(Data)) {
-        return FLT_PREOP_DISALLOW_FASTIO;
-    }
     DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
     return DlpDeny(Data, FltObjects); // Includes cached/noncached/paging writes.
 }
@@ -309,7 +446,12 @@ DlpPreFileSystemControl(
         fsctl = Data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
 #ifdef FSCTL_MANAGE_BYPASS_IO
         if (fsctl == FSCTL_MANAGE_BYPASS_IO &&
-            DlpF5ShouldVetoBypass(FltObjects)) {
+            (DlpF5ShouldVetoBypass(FltObjects) || DlpPolicyApplies(FltObjects))) {
+            if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+                Data->IoStatus.Status = STATUS_NOT_SUPPORTED;
+                Data->IoStatus.Information = 0;
+                return FLT_PREOP_COMPLETE;
+            }
             UNICODE_STRING reason = RTL_CONSTANT_STRING(
                 L"Driver-NCS F5: volume may require USB allowlist checks");
             NTSTATUS veto = FltVetoBypassIo(Data, FltObjects,
@@ -337,18 +479,50 @@ DlpPreFileSystemControl(
     }
 
     fsctl = Data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
-    switch (fsctl) {
-    case FSCTL_SET_ZERO_DATA:
-    case FSCTL_SET_SPARSE:
-    case FSCTL_SET_COMPRESSION:
-    case FSCTL_SET_REPARSE_POINT:
-    case FSCTL_DELETE_REPARSE_POINT:
-    case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
-    case FSCTL_OFFLOAD_WRITE:
+    if (DlpIsMutatingFsctl(fsctl)) {
+        if (FLT_IS_FASTIO_OPERATION(Data)) {
+            return FLT_PREOP_DISALLOW_FASTIO;
+        }
         DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
         return DlpDeny(Data, FltObjects);
-    default:
-        // Not a comprehensive FSCTL whitelist! Extend for your Windows/FS matrix.
+    }
+
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
+FLT_PREOP_CALLBACK_STATUS
+DlpPreAcquireForSectionSynchronization(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    *CompletionContext = NULL;
+
+    // Chỉ kiểm tra khi tạo mới section; không chặn SyncTypeOther (flush/teardown).
+    if (Data->Iopb->Parameters.AcquireForSectionSynchronization.SyncType !=
+        SyncTypeCreateSection) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
+
+    // Lưu ý WDK: Tuyệt đối KHÔNG trả về FLT_PREOP_DISALLOW_FASTIO cho
+    // IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION vì đây là callback không có đường IRP.
+    if (DlpF5ShouldDeny(Data, FltObjects)) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
+    }
+
+    ULONG protection =
+        Data->Iopb->Parameters.AcquireForSectionSynchronization.PageProtection;
+    if ((protection & (PAGE_READWRITE | PAGE_WRITECOPY |
+                       PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    if (!DlpPolicyApplies(FltObjects)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    DlpNotifyDeniedBestEffort(Data, STATUS_MEDIA_WRITE_PROTECTED);
+    return DlpDeny(Data, FltObjects);
 }

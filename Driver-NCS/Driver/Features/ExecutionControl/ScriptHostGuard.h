@@ -11,6 +11,12 @@
 // mở các tệp kịch bản (.bat, .cmd, .ps1, .vbs, .js...) trên volume USB để thực thi.
 //
 
+BOOLEAN
+DlpIsTrustedWindowsPath(
+    _In_opt_ PCUNICODE_STRING Path,
+    _In_ BOOLEAN AllowSystemRootPrefix
+);
+
 FLT_PREOP_CALLBACK_STATUS
 DlpScriptHostGuardPreCreate(
     _Inout_ PFLT_CALLBACK_DATA Data,
@@ -18,4 +24,3 @@ DlpScriptHostGuardPreCreate(
 );
 
 #endif // _SCRIPT_HOST_GUARD_H_
-

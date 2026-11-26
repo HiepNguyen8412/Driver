@@ -1,4 +1,5 @@
 #include "DlpDriver.h"
+#include "ScriptHostGuard.h"
 
 //
 // Kiểm tra tiền tố UNICODE_STRING không phân biệt hoa thường (Prefix check an
@@ -19,28 +20,66 @@ DlpUnicodeStringStartsWithIgnoreCase(_In_ PCUNICODE_STRING Source,
 }
 
 //
-// Xác minh đường dẫn executable có nằm trực tiếp trong thư mục Windows của
-// System Volume hay không Tuyệt đối không dùng substring match để tránh kẻ tấn
-// công tạo E:\Windows\malware.exe nhằm vượt Strict Mode.
+// Từ chối đường dẫn chứa thành phần duyệt ngược thư mục ("..")
 //
 static BOOLEAN
-DlpIsSystemWindowsImagePath(_In_opt_ PCUNICODE_STRING ImageFileName) {
-  if (ImageFileName == NULL || ImageFileName->Buffer == NULL ||
-      ImageFileName->Length == 0) {
+DlpContainsParentTraversal(_In_ PCUNICODE_STRING Path) {
+  if (Path == NULL || Path->Buffer == NULL || Path->Length == 0 ||
+      (Path->Length % sizeof(WCHAR)) != 0) {
     return FALSE;
   }
 
-  if (DlpUnicodeStringStartsWithIgnoreCase(ImageFileName, L"\\SystemRoot\\")) {
-    return TRUE;
+  USHORT chars = Path->Length / sizeof(WCHAR);
+  USHORT segStart = 0;
+
+  for (USHORT i = 0; i <= chars; ++i) {
+    BOOLEAN isSep = (i == chars || Path->Buffer[i] == L'\\' ||
+                     Path->Buffer[i] == L'/');
+    if (isSep) {
+      if ((i - segStart) == 2 &&
+          Path->Buffer[segStart] == L'.' &&
+          Path->Buffer[segStart + 1] == L'.') {
+        return TRUE;
+      }
+      segStart = i + 1;
+    }
   }
 
-  if (g_DlpData.SystemVolumeVerified &&
-      g_DlpData.SystemVolumeName[0] != L'\0') {
-    WCHAR sysWinPrefix[80];
-    if (NT_SUCCESS(RtlStringCchPrintfW(sysWinPrefix, ARRAYSIZE(sysWinPrefix),
-                                       L"%ws\\Windows\\",
-                                       g_DlpData.SystemVolumeName))) {
-      if (DlpUnicodeStringStartsWithIgnoreCase(ImageFileName, sysWinPrefix)) {
+  return FALSE;
+}
+
+//
+// Loại trừ các thư mục con người dùng có thể ghi trong \Windows\ (Temp, Tasks)
+//
+static BOOLEAN
+DlpIsExcludedWindowsSubdir(_In_ PCUNICODE_STRING Path,
+                             _In_ USHORT PrefixChars) {
+  static const PCWSTR kExcludedSubdirs[] = { L"Temp", L"Tasks" };
+
+  if (Path == NULL || Path->Buffer == NULL ||
+      (Path->Length / sizeof(WCHAR)) <= PrefixChars) {
+    return FALSE;
+  }
+
+  USHORT totalChars = Path->Length / sizeof(WCHAR);
+  USHORT remChars = totalChars - PrefixChars;
+  PCWSTR remBuf = &Path->Buffer[PrefixChars];
+
+  for (ULONG idx = 0; idx < ARRAYSIZE(kExcludedSubdirs); ++idx) {
+    UNICODE_STRING subStr;
+    RtlInitUnicodeString(&subStr, kExcludedSubdirs[idx]);
+    USHORT subChars = subStr.Length / sizeof(WCHAR);
+
+    if (remChars >= subChars) {
+      UNICODE_STRING candidate;
+      candidate.Buffer = (PWCH)remBuf;
+      candidate.Length = subStr.Length;
+      candidate.MaximumLength = subStr.Length;
+
+      if (RtlEqualUnicodeString(&candidate, &subStr, TRUE) &&
+          (remChars == subChars ||
+           remBuf[subChars] == L'\\' ||
+           remBuf[subChars] == L'/')) {
         return TRUE;
       }
     }
@@ -49,11 +88,106 @@ DlpIsSystemWindowsImagePath(_In_opt_ PCUNICODE_STRING ImageFileName) {
   return FALSE;
 }
 
+//
+// Xác minh đường dẫn có nằm trong thư mục Windows của System Volume đã xác minh
+// hay không (dùng chung cho ExecutionControl và ScriptHostGuard).
+//
+BOOLEAN
+DlpIsTrustedWindowsPath(_In_opt_ PCUNICODE_STRING Path,
+                          _In_ BOOLEAN AllowSystemRootPrefix) {
+  if (Path == NULL || Path->Buffer == NULL || Path->Length == 0 ||
+      (Path->Length % sizeof(WCHAR)) != 0) {
+    return FALSE;
+  }
+
+  if (!g_DlpData.SystemVolumeVerified ||
+      g_DlpData.SystemVolumeName[0] == L'\0') {
+    return FALSE;
+  }
+
+  if (DlpContainsParentTraversal(Path)) {
+    return FALSE;
+  }
+
+  if (AllowSystemRootPrefix &&
+      DlpUnicodeStringStartsWithIgnoreCase(Path, L"\\SystemRoot\\")) {
+    return !DlpIsExcludedWindowsSubdir(Path, (USHORT)(sizeof("\\SystemRoot\\") - 1));
+  }
+
+  WCHAR sysWinPrefix[80];
+  if (NT_SUCCESS(RtlStringCchPrintfW(sysWinPrefix, ARRAYSIZE(sysWinPrefix),
+                                     L"%ws\\Windows\\",
+                                     g_DlpData.SystemVolumeName))) {
+    if (DlpUnicodeStringStartsWithIgnoreCase(Path, sysWinPrefix)) {
+      SIZE_T prefixChars = 0;
+      if (NT_SUCCESS(RtlStringCchLengthW(sysWinPrefix, ARRAYSIZE(sysWinPrefix),
+                                         &prefixChars))) {
+        return !DlpIsExcludedWindowsSubdir(Path, (USHORT)prefixChars);
+      }
+    }
+  }
+
+  return FALSE;
+}
+
+//
+// Xác minh PFLT_VOLUME của FileObject thực sự khớp SystemVolumeName
+//
+static BOOLEAN
+DlpIsVolumeSystemRoot(_In_ PFLT_VOLUME Volume,
+                      _In_opt_ PCWSTR CachedVolumeName) {
+  if (!g_DlpData.SystemVolumeVerified ||
+      g_DlpData.SystemVolumeName[0] == L'\0') {
+    return FALSE;
+  }
+
+  if (CachedVolumeName != NULL && CachedVolumeName[0] != L'\0') {
+    return (_wcsicmp(CachedVolumeName, g_DlpData.SystemVolumeName) == 0);
+  }
+
+  if (Volume == NULL || KeGetCurrentIrql() > APC_LEVEL) {
+    return FALSE;
+  }
+
+  UCHAR stackBuf[sizeof(FLT_VOLUME_PROPERTIES) + 512];
+  PFLT_VOLUME_PROPERTIES props = (PFLT_VOLUME_PROPERTIES)stackBuf;
+  PVOID heapBuf = NULL;
+  ULONG lenRet = 0;
+
+  RtlZeroMemory(stackBuf, sizeof(stackBuf));
+  NTSTATUS status = FltGetVolumeProperties(Volume, props, sizeof(stackBuf), &lenRet);
+  if ((status == STATUS_BUFFER_TOO_SMALL || status == STATUS_BUFFER_OVERFLOW) &&
+      lenRet > sizeof(stackBuf) && lenRet <= 4096) {
+    heapBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, lenRet, DLP_POOL_TAG);
+    if (heapBuf != NULL) {
+      props = (PFLT_VOLUME_PROPERTIES)heapBuf;
+      status = FltGetVolumeProperties(Volume, props, lenRet, &lenRet);
+    }
+  }
+
+  BOOLEAN matched = FALSE;
+  if (NT_SUCCESS(status) &&
+      props->RealDeviceName.Buffer != NULL &&
+      props->RealDeviceName.Length > 0) {
+    UNICODE_STRING sysVolName;
+    RtlInitUnicodeString(&sysVolName, g_DlpData.SystemVolumeName);
+    matched = RtlEqualUnicodeString(&props->RealDeviceName, &sysVolName, TRUE);
+  }
+
+  if (heapBuf != NULL) {
+    ExFreePoolWithTag(heapBuf, DLP_POOL_TAG);
+  }
+  return matched;
+}
+
 typedef struct _DLP_ASYNC_EXEC_NOTIFY_CONTEXT {
   ULONG ProcessId;
   CHAR ProcessImageName[32];
   WCHAR TargetPath[512];
 } DLP_ASYNC_EXEC_NOTIFY_CONTEXT, *PDLP_ASYNC_EXEC_NOTIFY_CONTEXT;
+
+#define DLP_MAX_PENDING_EXEC_NOTIFICATIONS 64
+static volatile LONG g_PendingExecNotifications = 0;
 
 static VOID DlpAsyncExecNotifyWorker(_In_ PFLT_GENERIC_WORKITEM FltWorkItem,
                                      _In_ PVOID FltObject,
@@ -75,17 +209,24 @@ static VOID DlpAsyncExecNotifyWorker(_In_ PFLT_GENERIC_WORKITEM FltWorkItem,
     ExFreePoolWithTag(notifyCtx, DLP_POOL_TAG);
   }
 
+  InterlockedDecrement(&g_PendingExecNotifications);
   FltFreeGenericWorkItem(FltWorkItem);
 }
 
 //
 // Gửi sự kiện chặn thực thi lên GUI hoàn toàn bất đồng bộ (không chờ GUI trong
-// process callback)
+// process callback), giới hạn số work item đồng thời để chống cạn kiệt pool.
 //
 VOID DlpQueueAsyncExecNotification(_In_opt_ PEPROCESS Process,
                                    _In_ HANDLE ProcessId,
                                    _In_opt_ PCUNICODE_STRING ImageFileName) {
   if (g_DlpData.FilterHandle == NULL) {
+    return;
+  }
+
+  if (InterlockedIncrement(&g_PendingExecNotifications) >
+      DLP_MAX_PENDING_EXEC_NOTIFICATIONS) {
+    InterlockedDecrement(&g_PendingExecNotifications);
     return;
   }
 
@@ -97,12 +238,14 @@ VOID DlpQueueAsyncExecNotification(_In_opt_ PEPROCESS Process,
           POOL_FLAG_NON_PAGED, sizeof(DLP_ASYNC_EXEC_NOTIFY_CONTEXT),
           DLP_POOL_TAG);
   if (notifyCtx == NULL) {
+    InterlockedDecrement(&g_PendingExecNotifications);
     return;
   }
 
   PFLT_GENERIC_WORKITEM workItem = FltAllocateGenericWorkItem();
   if (workItem == NULL) {
     ExFreePoolWithTag(notifyCtx, DLP_POOL_TAG);
+    InterlockedDecrement(&g_PendingExecNotifications);
     return;
   }
 
@@ -126,7 +269,10 @@ VOID DlpQueueAsyncExecNotification(_In_opt_ PEPROCESS Process,
     if (copyBytes >= sizeof(notifyCtx->TargetPath)) {
       copyBytes = sizeof(notifyCtx->TargetPath) - sizeof(WCHAR);
     }
-    RtlCopyMemory(notifyCtx->TargetPath, ImageFileName->Buffer, copyBytes);
+    copyBytes -= (copyBytes % sizeof(WCHAR));
+    if (copyBytes > 0) {
+      RtlCopyMemory(notifyCtx->TargetPath, ImageFileName->Buffer, copyBytes);
+    }
     notifyCtx->TargetPath[copyBytes / sizeof(WCHAR)] = L'\0';
   }
 
@@ -137,6 +283,7 @@ VOID DlpQueueAsyncExecNotification(_In_opt_ PEPROCESS Process,
   if (!NT_SUCCESS(status)) {
     FltFreeGenericWorkItem(workItem);
     ExFreePoolWithTag(notifyCtx, DLP_POOL_TAG);
+    InterlockedDecrement(&g_PendingExecNotifications);
   }
 }
 
@@ -157,6 +304,9 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
   PUSB_VOLUME_CONTEXT volCtx = NULL;
   NTSTATUS status;
   DLP_VOLUME_TYPE type = DlpVolumeUnknown;
+  BOOLEAN isRemovable = FALSE;
+  BOOLEAN isSystemRootVolume = FALSE;
+  BOOLEAN strictMode = FALSE;
 
   // 1. NULL là thông báo tiến trình kết thúc -> Bỏ qua.
   if (CreateInfo == NULL) {
@@ -189,8 +339,9 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
   // 4. Lấy Volume Context đã được phân loại trong cache.
   // TUYỆT ĐỐI KHÔNG gọi IOCTL hoặc duyệt device stack từ process callback
   // để bảo đảm callback hoàn tất cực nhanh và không bao giờ gây deadlock.
-  // Đọc context đã gắn vào volume từ callback FileFilter/InstanceSetup; không
-  // truy vấn bus đồng bộ ở đây.
+  WCHAR cachedVolName[64];
+  cachedVolName[0] = L'\0';
+
   status = FltGetVolumeContext(g_DlpData.FilterHandle, volume,
                                (PFLT_CONTEXT *)&volCtx);
 
@@ -199,9 +350,24 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
         InterlockedCompareExchange64(&volCtx->CombinedPolicyState, 0, 0);
 
     type = DLP_EXTRACT_TYPE(state);
+    isRemovable =
+        (InterlockedCompareExchange(&volCtx->IsRemovableMedia, 0, 0) != 0);
+    if (type == DlpVolumeUnknown && volCtx->VolumeName[0] != L'\0') {
+      RtlCopyMemory(cachedVolName, volCtx->VolumeName, sizeof(cachedVolName));
+      cachedVolName[ARRAYSIZE(cachedVolName) - 1] = L'\0';
+    }
 
     FltReleaseContext(volCtx);
     volCtx = NULL;
+  }
+
+  strictMode =
+      (InterlockedCompareExchange(&g_DlpData.BlockUnknownVolumesOnExec, 0, 0) !=
+       0);
+  if (type == DlpVolumeUnknown && !isRemovable && strictMode &&
+      CreateInfo->FileOpenNameAvailable) {
+    isSystemRootVolume = DlpIsVolumeSystemRoot(
+        volume, (cachedVolName[0] != L'\0') ? cachedVolName : NULL);
   }
 
   // Giải phóng reference volume bắt buộc ngay lập tức.
@@ -223,6 +389,7 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
   // -> TỪ CHỐI (DENY). Chặn tạo tiến trình ngay tại kernel.
   if (type == DlpVolumeUsb) {
     CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
+    InterlockedIncrement(&g_DlpData.DeniedPeExecutions);
     InterlockedIncrement(&g_DlpData.DeniedUsbExecutions);
 
     DlpQueueAsyncExecNotification(Process, ProcessId,
@@ -238,14 +405,31 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
   // Ghi nhận telemetry phục vụ kiểm thử và xử lý theo chế độ kiểm soát Unknown.
   InterlockedIncrement(&g_DlpData.ExecutionUnknownVolumeCount);
 
-  if (InterlockedCompareExchange(&g_DlpData.BlockUnknownVolumesOnExec, 0, 0) !=
-      0) {
+  if (isRemovable) {
+    // Thiết bị gắn cờ FILE_REMOVABLE_MEDIA khi worker chưa hoàn tất BusType:
+    // luôn chặn ngay cả ở Permissive Mode để đóng cửa sổ race khi mới cắm USB.
+    CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
+    InterlockedIncrement(&g_DlpData.DeniedPeExecutions);
+    InterlockedIncrement(&g_DlpData.DeniedUsbExecutions);
+
+    DlpQueueAsyncExecNotification(Process, ProcessId,
+                                  CreateInfo->ImageFileName);
+
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+               "[DLP/EXEC] Blocked UNKNOWN removable-media process: PID=%p "
+               "Status=0x%08X\n",
+               ProcessId, (ULONG)STATUS_ACCESS_DENIED);
+    return;
+  }
+
+  if (strictMode) {
     //
     // ĐIỀU KIỆN AN TOÀN KHI BẬT STRICT MODE (Strict Mode Safety Guardrails):
-    // Chỉ miễn trừ nếu prefix thực sự nằm trong thư mục Windows của System
-    // Volume đã xác minh.
+    // Chỉ miễn trừ nếu FileOpenNameAvailable, volume thật khớp SystemVolumeName
+    // và đường dẫn nằm trong thư mục Windows hợp lệ (không traversal / Temp / Tasks).
     //
-    if (DlpIsSystemWindowsImagePath(CreateInfo->ImageFileName)) {
+    if (CreateInfo->FileOpenNameAvailable && isSystemRootVolume &&
+        DlpIsTrustedWindowsPath(CreateInfo->ImageFileName, TRUE)) {
       DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
                  "[DLP/EXEC] Strict Mode Guardrail: Allowed critical system "
                  "process on unverified volume: PID=%p\n",
@@ -255,6 +439,7 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
 
     // Chế độ nghiêm ngặt (Strict / Zero-Trust): Chặn volume chưa xác minh
     CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
+    InterlockedIncrement(&g_DlpData.DeniedPeExecutions);
     InterlockedIncrement(&g_DlpData.DeniedUsbExecutions);
 
     DlpQueueAsyncExecNotification(Process, ProcessId,
