@@ -24,10 +24,9 @@
 //
 typedef enum _DLP_NOTIFICATION_TYPE {
   DlpNotifyFileBlocked = 1, // Phát hiện và chặn tạo/ghi file mới thành công
-  DlpNotifyRollbackFailed,  // Rollback thất bại (Nguy cơ rò rỉ dữ liệu)
-  DlpNotifyVolumeLockedReadOnly, // Volume bị khóa thành Read-Only do đạt ngưỡng
-                                 // lỗi
-  DlpNotifyAvActionAllowed, // Tiến trình AV thực hiện thao tác được phê duyệt
+  DlpNotifyRollbackFailed,  // Legacy V2.x unused (kept for enum ordinal ABI)
+  DlpNotifyVolumeLockedReadOnly, // Legacy V2.x unused (kept for enum ordinal ABI)
+  DlpNotifyAvActionAllowed, // Legacy V2.x unused (kept for enum ordinal ABI)
   DlpNotifyExecBlocked // Feature 2: Chặn thực thi tiến trình có image trên USB
 } DLP_NOTIFICATION_TYPE;
 
@@ -120,10 +119,9 @@ typedef struct _DLP_VOLUME_STATUS_INFO {
   LONG PreCreateCalls;       // Số lần DlpPreCreate đã gọi
   LONG PreWriteCalls;        // Số lần DlpPreWrite đã gọi
   LONG DeniedWrites;         // Số lần thao tác ghi bị chặn (Write Protected)
-  LONG PostCreateCalls;      // Số lần DlpPostCreate đã gọi trên volume
-  LONG DeniedOpens; // Số lần mở file bị chặn trong PreCreate/PostCreate
-                    // (Lockdown Lớp 1)
-  LONG DeniedReads; // Số lần đọc dữ liệu bị chặn trong PreRead (Lockdown Lớp 2)
+  LONG PostCreateCalls;      // Legacy V2.x unused (luôn 0; giữ cho ABI)
+  LONG DeniedOpens;          // Legacy V2.x unused (luôn 0; giữ cho ABI)
+  LONG DeniedReads;          // Số lần đọc dữ liệu bị chặn trong PreRead (F5)
 } DLP_VOLUME_STATUS_INFO, *PDLP_VOLUME_STATUS_INFO;
 
 //
@@ -131,7 +129,7 @@ typedef struct _DLP_VOLUME_STATUS_INFO {
 //
 typedef struct _DLP_COMMAND_MSG {
   DLP_COMMAND_TYPE Command;
-  ULONG TargetPid;
+  ULONG TargetPid;           // Legacy unused (giữ nguyên layout ABI V3.3)
   BOOLEAN EnableDlpBlocking; // Bật/Tắt tính năng (Feature 1 hoặc Feature 2 tùy
                              // theo Command)
   BOOLEAN
@@ -192,19 +190,31 @@ typedef struct _DLP_EXECUTION_POLICY_REPLY {
 // Khóa chặt layout nhị phân (ABI) ngay tại thời điểm biên dịch
 // Đảm bảo tuyệt đối không bị lệch trường hoặc sai căn lề giữa Kernel và User-mode
 //
+C_ASSERT(sizeof(DLP_NOTIFICATION_TYPE) == 4);
+C_ASSERT(sizeof(DLP_COMMAND_TYPE) == 4);
+C_ASSERT(sizeof(DLP_NOTIFICATION_MSG) == 1568);
+C_ASSERT(FIELD_OFFSET(DLP_NOTIFICATION_MSG, Timestamp) == 1552);
+C_ASSERT(FIELD_OFFSET(DLP_NOTIFICATION_MSG, FinalStatus) == 1560);
+C_ASSERT(sizeof(DLP_COMMAND_MSG) == 140);
+C_ASSERT(FIELD_OFFSET(DLP_COMMAND_MSG, VolumeDeviceName) == 10);
+C_ASSERT(sizeof(DLP_COMMAND_REPLY) == 180);
+C_ASSERT(FIELD_OFFSET(DLP_COMMAND_REPLY, VolumeStatus) == 12);
 C_ASSERT(sizeof(DLP_VOLUME_STATUS_INFO) == 168);
 C_ASSERT(sizeof(((PDLP_VOLUME_STATUS_INFO)0)->ProtectionEnabled) == 1);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, ProtectionEnabled) == 136);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, PolicyGeneration) == 140);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, DeniedOpens) == 160);
 C_ASSERT(FIELD_OFFSET(DLP_VOLUME_STATUS_INFO, DeniedReads) == 164);
+C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY_V1) == DLP_EXECUTION_POLICY_REPLY_V1_SIZE);
 C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY_V1) == 12);
+C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY) == DLP_EXECUTION_POLICY_REPLY_V2_SIZE);
 C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY) == 16);
 C_ASSERT(FIELD_OFFSET(DLP_EXECUTION_POLICY_REPLY, DeniedProcessCount) == 8);
 C_ASSERT(FIELD_OFFSET(DLP_EXECUTION_POLICY_REPLY, DeniedScriptCount) == 12);
 C_ASSERT(sizeof(DLP_F5_COMMAND) == 400);
 C_ASSERT(sizeof(DLP_F5_REPLY) == 296);
 C_ASSERT(FIELD_OFFSET(DLP_F5_COMMAND, Identity) == 16);
+C_ASSERT(FIELD_OFFSET(DLP_F5_COMMAND, VolumeDeviceName) == 272);
 C_ASSERT(FIELD_OFFSET(DLP_F5_REPLY, Identity) == 40);
 
 #endif // _DLP_COMMON_H_

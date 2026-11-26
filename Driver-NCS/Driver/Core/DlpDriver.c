@@ -64,6 +64,12 @@ CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
         NULL
     },
     {
+        IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
+        0,
+        DlpPreAcquireForSectionSynchronization,
+        NULL
+    },
+    {
         IRP_MJ_OPERATION_END
     }
 };
@@ -96,7 +102,7 @@ CONST FLT_REGISTRATION FilterRegistration = {
     DlpFilterUnload,                    // FilterUnload
     DlpInstanceSetup,                   // InstanceSetup
     DlpInstanceQueryTeardown,           // InstanceQueryTeardown
-    NULL,                               // InstanceTeardownStart
+    DlpInstanceTeardownStart,           // InstanceTeardownStart
     NULL,                               // InstanceTeardownComplete
     NULL,                               // GenerateFileName
     NULL,                               // NormalizeNameComponent
@@ -163,21 +169,30 @@ DlpInitSystemVolumeInfo(VOID)
     if (g_DlpData.FilterHandle != NULL) {
         status = FltGetVolumeFromFileObject(g_DlpData.FilterHandle, fileObj, &sysVolume);
         if (NT_SUCCESS(status) && sysVolume != NULL) {
-            UCHAR propBuffer[sizeof(FLT_VOLUME_PROPERTIES) + 512];
-            PFLT_VOLUME_PROPERTIES props = (PFLT_VOLUME_PROPERTIES)propBuffer;
             ULONG lenRet = 0;
-
-            RtlZeroMemory(propBuffer, sizeof(propBuffer));
-            status = FltGetVolumeProperties(sysVolume, props, sizeof(propBuffer), &lenRet);
-            if (NT_SUCCESS(status) &&
-                props->RealDeviceName.Buffer != NULL &&
-                props->RealDeviceName.Length > 0)
-            {
-                ULONG chars = props->RealDeviceName.Length / sizeof(WCHAR);
-                if (chars > 0 && chars < 64) {
-                    RtlCopyMemory(g_DlpData.SystemVolumeName, props->RealDeviceName.Buffer, chars * sizeof(WCHAR));
-                    g_DlpData.SystemVolumeName[chars] = L'\0';
-                    g_DlpData.SystemVolumeVerified = TRUE;
+            status = FltGetVolumeProperties(sysVolume, NULL, 0, &lenRet);
+            if ((status == STATUS_BUFFER_TOO_SMALL || status == STATUS_BUFFER_OVERFLOW) &&
+                lenRet >= sizeof(FLT_VOLUME_PROPERTIES)) {
+                PFLT_VOLUME_PROPERTIES props = (PFLT_VOLUME_PROPERTIES)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED, lenRet, DLP_POOL_TAG);
+                if (props != NULL) {
+                    status = FltGetVolumeProperties(sysVolume, props, lenRet, &lenRet);
+                    if (NT_SUCCESS(status) &&
+                        props->RealDeviceName.Buffer != NULL &&
+                        props->RealDeviceName.Length > 0 &&
+                        (props->RealDeviceName.Length % sizeof(WCHAR)) == 0) {
+                        ULONG chars = props->RealDeviceName.Length / sizeof(WCHAR);
+                        if (chars > 0 && chars < ARRAYSIZE(g_DlpData.SystemVolumeName)) {
+                            RtlCopyMemory(g_DlpData.SystemVolumeName,
+                                          props->RealDeviceName.Buffer,
+                                          chars * sizeof(WCHAR));
+                            g_DlpData.SystemVolumeName[chars] = L'\0';
+                            g_DlpData.SystemVolumeVerified = TRUE;
+                        }
+                    }
+                    ExFreePoolWithTag(props, DLP_POOL_TAG);
+                } else {
+                    status = STATUS_INSUFFICIENT_RESOURCES;
                 }
             }
             FltObjectDereference(sysVolume);
@@ -185,28 +200,38 @@ DlpInitSystemVolumeInfo(VOID)
         }
     }
 
-    // Cách 2 (Fallback): Truy vấn Object Name trực tiếp từ Vpb->RealDevice hoặc DeviceObject
+    // Cách 2 (Fallback): Chỉ truy vấn Object Name từ Vpb->RealDevice; không tin
+    // fileObj->DeviceObject (có thể là FS CDO như \FileSystem\Ntfs).
     if (!g_DlpData.SystemVolumeVerified) {
         PDEVICE_OBJECT targetDev = (fileObj->Vpb != NULL && fileObj->Vpb->RealDevice != NULL)
             ? fileObj->Vpb->RealDevice
-            : fileObj->DeviceObject;
+            : NULL;
 
         if (targetDev != NULL) {
-            UCHAR nameBuffer[sizeof(OBJECT_NAME_INFORMATION) + 260 * sizeof(WCHAR)];
-            POBJECT_NAME_INFORMATION nameInfo = (POBJECT_NAME_INFORMATION)nameBuffer;
             ULONG lenRet = 0;
-
-            RtlZeroMemory(nameBuffer, sizeof(nameBuffer));
-            status = ObQueryNameString(targetDev, nameInfo, sizeof(nameBuffer), &lenRet);
-            if (NT_SUCCESS(status) &&
-                nameInfo->Name.Buffer != NULL &&
-                nameInfo->Name.Length > 0)
-            {
-                ULONG chars = nameInfo->Name.Length / sizeof(WCHAR);
-                if (chars > 0 && chars < 64) {
-                    RtlCopyMemory(g_DlpData.SystemVolumeName, nameInfo->Name.Buffer, chars * sizeof(WCHAR));
-                    g_DlpData.SystemVolumeName[chars] = L'\0';
-                    g_DlpData.SystemVolumeVerified = TRUE;
+            status = ObQueryNameString(targetDev, NULL, 0, &lenRet);
+            if ((status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL) &&
+                lenRet > sizeof(OBJECT_NAME_INFORMATION)) {
+                POBJECT_NAME_INFORMATION nameInfo = (POBJECT_NAME_INFORMATION)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED, lenRet, DLP_POOL_TAG);
+                if (nameInfo != NULL) {
+                    status = ObQueryNameString(targetDev, nameInfo, lenRet, &lenRet);
+                    if (NT_SUCCESS(status) &&
+                        nameInfo->Name.Buffer != NULL &&
+                        nameInfo->Name.Length > 0 &&
+                        (nameInfo->Name.Length % sizeof(WCHAR)) == 0) {
+                        ULONG chars = nameInfo->Name.Length / sizeof(WCHAR);
+                        if (chars > 0 && chars < ARRAYSIZE(g_DlpData.SystemVolumeName)) {
+                            RtlCopyMemory(g_DlpData.SystemVolumeName,
+                                          nameInfo->Name.Buffer,
+                                          chars * sizeof(WCHAR));
+                            g_DlpData.SystemVolumeName[chars] = L'\0';
+                            g_DlpData.SystemVolumeVerified = TRUE;
+                        }
+                    }
+                    ExFreePoolWithTag(nameInfo, DLP_POOL_TAG);
+                } else {
+                    status = STATUS_INSUFFICIENT_RESOURCES;
                 }
             }
         }
@@ -246,8 +271,13 @@ DriverEntry(
     RtlZeroMemory(&g_DlpData, sizeof(DLP_GLOBAL_DATA));
     InterlockedExchange(&g_DlpData.EnableDlpBlocking, TRUE);      // Mặc định bật bảo vệ.
     InterlockedExchange(&g_DlpData.BlockFileOpen, FALSE);         // Read-only by default; allow read opens
+    InterlockedExchange(&g_DlpData.PolicyGeneration, 0);
+    InterlockedExchange64(&g_DlpData.GlobalPolicyState,
+                          DLP_PACK_GLOBAL_POLICY(TRUE, 0));
     InterlockedExchange(&g_DlpData.EnableUsbExecutionBlock, FALSE); // Feature 2: Mac dinh OFF trong giai doan kiem thu VM
     InterlockedExchange(&g_DlpData.DeniedUsbExecutions, 0);
+    InterlockedExchange(&g_DlpData.DeniedPeExecutions, 0);
+    InterlockedExchange(&g_DlpData.DeniedScriptExecutions, 0);
     InterlockedExchange(&g_DlpData.ExecutionVolumeLookupFailures, 0);
     InterlockedExchange(&g_DlpData.ExecutionUnknownVolumeCount, 0);
     InterlockedExchange(&g_DlpData.BlockUnknownVolumesOnExec, FALSE); // Mặc định Permissive để chống chặn nhầm
@@ -286,7 +316,9 @@ DriverEntry(
     status = FltBuildDefaultSecurityDescriptor(&secDesc, FLT_PORT_ALL_ACCESS);
     if (!NT_SUCCESS(status)) {
         DbgPrint("[DLP] FltBuildDefaultSecurityDescriptor that bai! Status: 0x%08X\n", status);
+        DlpClassificationQueueStop();
         FltUnregisterFilter(g_DlpData.FilterHandle);
+        g_DlpData.FilterHandle = NULL;
         return status;
     }
 
@@ -314,6 +346,7 @@ DriverEntry(
 
     if (!NT_SUCCESS(status)) {
         DbgPrint("[DLP] FltCreateCommunicationPort that bai! Status: 0x%08X\n", status);
+        DlpClassificationQueueStop();
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;
         return status;
@@ -327,7 +360,6 @@ DriverEntry(
         DbgPrint("[DLP] FltStartFiltering that bai! Status: 0x%08X\n", status);
         FltCloseCommunicationPort(g_DlpData.ServerPort);
         g_DlpData.ServerPort = NULL;
-        DlpCloseAllClientPorts();
         DlpClassificationQueueStop();
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;
@@ -345,15 +377,14 @@ DriverEntry(
     if (!NT_SUCCESS(status)) {
         DbgPrint("[DLP/EXEC] Register callback failed: 0x%08X\n", (ULONG)status);
 
-        // Don dep nhung resource da khoi tao.
+        // Don dep nhung resource da khoi tao theo dung thu tu teardown:
+        // dong server port, dung queue cho phan loai, roi FltUnregisterFilter
+        // (FltUnregisterFilter se goi DlpPortDisconnectNotify dong moi client port).
         if (g_DlpData.ServerPort != NULL) {
             FltCloseCommunicationPort(g_DlpData.ServerPort);
             g_DlpData.ServerPort = NULL;
         }
-        DlpCloseAllClientPorts();
-
         DlpClassificationQueueStop();
-
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;
 
@@ -409,11 +440,11 @@ DlpFilterUnload(
         g_DlpData.ServerPort = NULL;
     }
 
-    // 2. Chờ rundown protection và đóng an toàn toàn bộ ClientPorts đang kết nối
-    DlpCloseAllClientPorts();
-
-    // 3. Hủy đăng ký Filter khỏi Filter Manager (chờ mọi Generic Work Item hoàn tất)
+    // 2. Dừng hàng đợi phân loại trước khi FltUnregisterFilter tháo instance
     DlpClassificationQueueStop(); // Drop waiting references before unregister.
+
+    // 3. Hủy đăng ký Filter khỏi Filter Manager (chờ mọi callback/work item hoàn tất
+    // và gọi DlpPortDisconnectNotify đóng an toàn mọi ClientPort khi FilterHandle còn hợp lệ)
     if (g_DlpData.FilterHandle != NULL) {
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;

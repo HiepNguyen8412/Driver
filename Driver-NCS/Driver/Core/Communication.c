@@ -39,28 +39,35 @@ VOID DlpSendNotificationWithImageNameToUserMode(
     _In_ DLP_NOTIFICATION_TYPE Type, _In_ ULONG ProcessId,
     _In_opt_ PCSTR ProcessImageNameAnsi, _In_opt_ PCUNICODE_STRING FilePath,
     _In_ NTSTATUS Status) {
-  // FltSendMessage chỉ được phép gọi ở IRQL < DISPATCH_LEVEL
-  if (KeGetCurrentIrql() >= DISPATCH_LEVEL || g_DlpData.FilterHandle == NULL) {
+  // RtlAnsiStringToUnicodeString su dung bang ma NLS trong Paged Pool (yeu cau PASSIVE_LEVEL).
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() ||
+      g_DlpData.FilterHandle == NULL) {
     return;
   }
 
-  DLP_NOTIFICATION_MSG msg;
-  RtlZeroMemory(&msg, sizeof(DLP_NOTIFICATION_MSG));
+  PDLP_NOTIFICATION_MSG msg = (PDLP_NOTIFICATION_MSG)ExAllocatePool2(
+      POOL_FLAG_NON_PAGED, sizeof(DLP_NOTIFICATION_MSG), DLP_POOL_TAG);
+  if (msg == NULL) {
+    return;
+  }
+  RtlZeroMemory(msg, sizeof(DLP_NOTIFICATION_MSG));
 
-  msg.Type = Type;
-  msg.ProcessId = ProcessId;
-  KeQuerySystemTime(&msg.Timestamp);
-  msg.FinalStatus = Status;
+  msg->Type = Type;
+  msg->ProcessId = ProcessId;
+  KeQuerySystemTime(&msg->Timestamp);
+  msg->FinalStatus = Status;
 
   if (ProcessImageNameAnsi != NULL) {
     ANSI_STRING ansi;
     UNICODE_STRING ustr;
     RtlInitAnsiString(&ansi, ProcessImageNameAnsi);
-    ustr.Buffer = msg.ProcessImageName;
-    ustr.MaximumLength = sizeof(msg.ProcessImageName);
+    ustr.Buffer = msg->ProcessImageName;
+    ustr.MaximumLength = sizeof(msg->ProcessImageName) - sizeof(WCHAR);
     ustr.Length = 0;
     if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE))) {
-      msg.ProcessImageName[0] = L'\0';
+      msg->ProcessImageName[0] = L'\0';
+    } else {
+      msg->ProcessImageName[ARRAYSIZE(msg->ProcessImageName) - 1] = L'\0';
     }
   } else if (ProcessId != 0) {
     PEPROCESS proc = NULL;
@@ -71,11 +78,13 @@ VOID DlpSendNotificationWithImageNameToUserMode(
         ANSI_STRING ansi;
         UNICODE_STRING ustr;
         RtlInitAnsiString(&ansi, imgName);
-        ustr.Buffer = msg.ProcessImageName;
-        ustr.MaximumLength = sizeof(msg.ProcessImageName);
+        ustr.Buffer = msg->ProcessImageName;
+        ustr.MaximumLength = sizeof(msg->ProcessImageName) - sizeof(WCHAR);
         ustr.Length = 0;
         if (!NT_SUCCESS(RtlAnsiStringToUnicodeString(&ustr, &ansi, FALSE))) {
-          msg.ProcessImageName[0] = L'\0';
+          msg->ProcessImageName[0] = L'\0';
+        } else {
+          msg->ProcessImageName[ARRAYSIZE(msg->ProcessImageName) - 1] = L'\0';
         }
       }
       ObDereferenceObject(proc);
@@ -83,12 +92,14 @@ VOID DlpSendNotificationWithImageNameToUserMode(
   }
 
   if (FilePath != NULL && FilePath->Buffer != NULL && FilePath->Length > 0) {
-    USHORT copyLen = FilePath->Length;
-    if (copyLen >= sizeof(msg.TargetFilePath)) {
-      copyLen = sizeof(msg.TargetFilePath) - sizeof(WCHAR);
+    USHORT copyLen = FilePath->Length & ~(USHORT)(sizeof(WCHAR) - 1);
+    if (copyLen >= sizeof(msg->TargetFilePath)) {
+      copyLen = sizeof(msg->TargetFilePath) - sizeof(WCHAR);
     }
-    RtlCopyMemory(msg.TargetFilePath, FilePath->Buffer, copyLen);
-    msg.TargetFilePath[copyLen / sizeof(WCHAR)] = L'\0';
+    if (copyLen > 0) {
+      RtlCopyMemory(msg->TargetFilePath, FilePath->Buffer, copyLen);
+    }
+    msg->TargetFilePath[copyLen / sizeof(WCHAR)] = L'\0';
   }
 
   //
@@ -112,11 +123,13 @@ VOID DlpSendNotificationWithImageNameToUserMode(
     KeReleaseSpinLock(&g_DlpData.ClientPortLock, oldIrql);
 
     if (port != NULL) {
-      (VOID) FltSendMessage(g_DlpData.FilterHandle, &port, &msg,
+      (VOID) FltSendMessage(g_DlpData.FilterHandle, &port, msg,
                             sizeof(DLP_NOTIFICATION_MSG), NULL, NULL, &timeout);
       ExReleaseRundownProtection(&slot->Rundown);
     }
   }
+
+  ExFreePoolWithTag(msg, DLP_POOL_TAG);
 }
 
 //
@@ -192,12 +205,14 @@ VOID DlpPortDisconnectNotify(_In_opt_ PVOID ConnectionCookie) {
     return;
   }
 
+  PFLT_PORT portToClose = NULL;
   BOOLEAN needWait = FALSE;
   KIRQL oldIrql;
 
   KeAcquireSpinLock(&g_DlpData.ClientPortLock, &oldIrql);
   if (slot->Port != NULL && !slot->Closing) {
     slot->Closing = TRUE;
+    portToClose = slot->Port;
     slot->Port = NULL;
     needWait = TRUE;
   }
@@ -205,14 +220,16 @@ VOID DlpPortDisconnectNotify(_In_opt_ PVOID ConnectionCookie) {
 
   if (needWait) {
     // Chờ toàn bộ lời gọi FltSendMessage đang dùng slot này kết thúc trước khi
-    // trả về Filter Manager
+    // đóng ClientPort theo hợp đồng WDK DisconnectNotifyCallback.
     ExWaitForRundownProtectionRelease(&slot->Rundown);
+
+    if (g_DlpData.FilterHandle != NULL && portToClose != NULL) {
+      FltCloseClientPort(g_DlpData.FilterHandle, &portToClose);
+    }
 
     KeAcquireSpinLock(&g_DlpData.ClientPortLock, &oldIrql);
     slot->Closing = FALSE;
     KeReleaseSpinLock(&g_DlpData.ClientPortLock, oldIrql);
-    // Lưu ý: Tuyệt đối không gọi FltCloseClientPort ở đây.
-    // Filter Manager sẽ tự động đóng ClientPort ngay sau khi hàm này hoàn tất.
   }
 }
 
@@ -239,33 +256,48 @@ DlpPortMessageNotify(_In_opt_ PVOID PortCookie,
   if (InputBuffer == NULL || InputBufferSize < sizeof(DLP_COMMAND_TYPE)) {
     return STATUS_INVALID_PARAMETER;
   }
+  if (OutputBuffer == NULL && OutputBufferSize > 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
-  // F5 ABI v1: giao thuc rieng, khong sua DLP_COMMAND_MSG / DLP_COMMAND_REPLY
-  // cua V3.3. Buffer tu UserMode phai duoc copy trong SEH truoc khi su dung.
-  DLP_COMMAND_TYPE incomingType = (DLP_COMMAND_TYPE)0;
+  // Doc InputBuffer MOT LAN duy nhat trong SEH de tranh TOCTOU double-fetch.
+  union {
+    DLP_COMMAND_TYPE Type;
+    DLP_F5_COMMAND F5;
+    DLP_COMMAND_MSG Cmd;
+  } inBuf;
+  RtlZeroMemory(&inBuf, sizeof(inBuf));
+
+  ULONG copyBytes = (InputBufferSize > sizeof(inBuf))
+      ? (ULONG)sizeof(inBuf)
+      : InputBufferSize;
   __try {
-    RtlCopyMemory(&incomingType, InputBuffer, sizeof(incomingType));
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    RtlCopyMemory(&inBuf, InputBuffer, copyBytes);
+  } __except (FsRtlIsNtstatusExpected(GetExceptionCode())
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
     return GetExceptionCode();
   }
+
+  DLP_COMMAND_TYPE incomingType = inBuf.Type;
   if (incomingType >= DlpCmdF5Query &&
       incomingType <= DlpCmdF5RetryVolume) {
-    DLP_F5_COMMAND f5Command = {0};
-    DLP_F5_REPLY f5Reply = {0};
+    DLP_F5_COMMAND f5Command;
+    DLP_F5_REPLY f5Reply;
+    RtlZeroMemory(&f5Command, sizeof(f5Command));
+    RtlZeroMemory(&f5Reply, sizeof(f5Reply));
     if (InputBufferSize != sizeof(f5Command) || OutputBuffer == NULL ||
         OutputBufferSize < sizeof(f5Reply)) {
       return STATUS_INFO_LENGTH_MISMATCH;
     }
-    __try {
-      RtlCopyMemory(&f5Command, InputBuffer, sizeof(f5Command));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-      return GetExceptionCode();
-    }
+    f5Command = inBuf.F5;
     f5Command.VolumeDeviceName[63] = L'\0';
     (VOID)DlpF5HandleCommand(&f5Command, &f5Reply);
     __try {
       RtlCopyMemory(OutputBuffer, &f5Reply, sizeof(f5Reply));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode())
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
       return GetExceptionCode();
     }
     *ReturnOutputBufferLength = sizeof(f5Reply);
@@ -276,18 +308,9 @@ DlpPortMessageNotify(_In_opt_ PVOID PortCookie,
     return STATUS_INVALID_PARAMETER;
   }
 
-  //
-  // Sao chép an toàn InputBuffer vào local stack bên trong __try / __except.
-  // Tránh nguy cơ truy cập bộ nhớ UserMode chưa được khóa gây kernel bugcheck.
-  //
-  DLP_COMMAND_MSG localCmd = {0};
-  __try {
-    RtlCopyMemory(&localCmd, InputBuffer, sizeof(localCmd));
-  } __except (FsRtlIsNtstatusExpected(GetExceptionCode())
-                  ? EXCEPTION_EXECUTE_HANDLER
-                  : EXCEPTION_CONTINUE_SEARCH) {
-    return GetExceptionCode();
-  }
+  DLP_COMMAND_MSG localCmd;
+  RtlZeroMemory(&localCmd, sizeof(localCmd));
+  localCmd = inBuf.Cmd;
 
   // Bảo đảm ký tự kết thúc null trong giới hạn mảng VolumeDeviceName
   localCmd
@@ -300,7 +323,8 @@ DlpPortMessageNotify(_In_opt_ PVOID PortCookie,
   //
   if (localCmd.Command == DlpCmdSetExecutionPolicy ||
       localCmd.Command == DlpCmdQueryExecutionPolicy) {
-    DLP_EXECUTION_POLICY_REPLY execReply = {0};
+    DLP_EXECUTION_POLICY_REPLY execReply;
+    RtlZeroMemory(&execReply, sizeof(execReply));
 
     // Hỗ trợ tương thích ngược ABI hai chiều:
     // Chấp nhận cả buffer 12-byte (V3.1 Legacy) và 16-byte (V3.3 Unified)
@@ -308,8 +332,8 @@ DlpPortMessageNotify(_In_opt_ PVOID PortCookie,
       return STATUS_BUFFER_TOO_SMALL;
     }
 
-    ULONG replyBytes = (OutputBufferSize >= sizeof(execReply))
-        ? sizeof(execReply)
+    ULONG replyBytes = (OutputBufferSize >= DLP_EXECUTION_POLICY_REPLY_V2_SIZE)
+        ? DLP_EXECUTION_POLICY_REPLY_V2_SIZE
         : DLP_EXECUTION_POLICY_REPLY_V1_SIZE;
 
     if (localCmd.Command == DlpCmdSetExecutionPolicy) {
@@ -350,18 +374,13 @@ DlpPortMessageNotify(_In_opt_ PVOID PortCookie,
             : 0;
 
     execReply.Reserved[1] = g_DlpData.SystemVolumeVerified ? 1 : 0;
-    execReply.Reserved[2] = 1; // V3.3: ScriptHostGuard is active and integrated
+    execReply.Reserved[2] = execReply.Enabled ? 1 : 0;
 
-    // Phân tách thống kê: PE Process và Script Host
-    LONG totalDenied =
-        InterlockedCompareExchange(&g_DlpData.DeniedUsbExecutions, 0, 0);
-    LONG scriptDenied =
+    // Đọc độc lập từng bộ đếm nguyên tử PE và Script Host (tránh race khi trừ)
+    execReply.DeniedProcessCount =
+        InterlockedCompareExchange(&g_DlpData.DeniedPeExecutions, 0, 0);
+    execReply.DeniedScriptCount =
         InterlockedCompareExchange(&g_DlpData.DeniedScriptExecutions, 0, 0);
-    LONG peDenied =
-        (totalDenied >= scriptDenied) ? (totalDenied - scriptDenied) : 0;
-
-    execReply.DeniedProcessCount = peDenied;
-    execReply.DeniedScriptCount = scriptDenied;
 
     __try {
       RtlCopyMemory(OutputBuffer, &execReply, replyBytes);
@@ -376,10 +395,14 @@ DlpPortMessageNotify(_In_opt_ PVOID PortCookie,
     return STATUS_SUCCESS;
   }
 
-  DLP_COMMAND_REPLY localReply = {0};
+  DLP_COMMAND_REPLY localReply;
+  RtlZeroMemory(&localReply, sizeof(localReply));
   BOOLEAN hasReply = FALSE;
 
-  if (OutputBuffer != NULL && OutputBufferSize >= sizeof(DLP_COMMAND_REPLY)) {
+  if (OutputBuffer != NULL) {
+    if (OutputBufferSize < sizeof(DLP_COMMAND_REPLY)) {
+      return STATUS_BUFFER_TOO_SMALL;
+    }
     hasReply = TRUE;
   }
 
@@ -402,22 +425,30 @@ DlpPortMessageNotify(_In_opt_ PVOID PortCookie,
     KeWaitForSingleObject(&g_DlpData.PolicyMutex, Executive, KernelMode, FALSE,
                           NULL);
 
-    InterlockedIncrement(&g_DlpData.PolicyGeneration);
-    InterlockedExchange(&g_DlpData.EnableDlpBlocking,
-                        localCmd.EnableDlpBlocking ? TRUE : FALSE);
-    InterlockedExchange(&g_DlpData.BlockFileOpen,
-                        FALSE); // Total Lockdown da duoc loai bo; luon giu
-                                // FALSE (Che do Chong ghi / Read-Only)
+    if (InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0) >=
+        MAXLONG - 1) {
+      if (hasReply) {
+        localReply.Status = STATUS_INTEGER_OVERFLOW;
+      }
+    } else {
+      LONG newGen = InterlockedIncrement(&g_DlpData.PolicyGeneration);
+      BOOLEAN enableBlocking = (localCmd.EnableDlpBlocking != FALSE);
+      InterlockedExchange(&g_DlpData.EnableDlpBlocking,
+                          enableBlocking ? TRUE : FALSE);
+      InterlockedExchange(&g_DlpData.BlockFileOpen,
+                          FALSE); // Total Lockdown da duoc loai bo; luon giu
+                                  // FALSE (Che do Chong ghi / Read-Only)
+      InterlockedExchange64(&g_DlpData.GlobalPolicyState,
+                            DLP_PACK_GLOBAL_POLICY(enableBlocking, newGen));
 
-    DbgPrint("[DLP] Cap nhat policy (Serialized PASSIVE): EnableDlpBlocking = "
-             "%d, WriteProtectOnly = 1 (Gen: %d)\n",
-             localCmd.EnableDlpBlocking, g_DlpData.PolicyGeneration);
+      DbgPrint("[DLP] Cap nhat policy (Serialized PASSIVE): EnableDlpBlocking = "
+               "%d, WriteProtectOnly = 1 (Gen: %d)\n",
+               enableBlocking ? 1 : 0, newGen);
 
-    // Đồng bộ trạng thái ProtectionEnabled tới toàn bộ USB Volume Contexts
-    {
+      // Đồng bộ trạng thái ProtectionEnabled tới toàn bộ USB Volume Contexts
       ULONG syncedCount = 0;
-      NTSTATUS syncStatus = DlpSyncAllVolumesProtection(
-          localCmd.EnableDlpBlocking ? TRUE : FALSE, &syncedCount);
+      NTSTATUS syncStatus =
+          DlpSyncAllVolumesProtection(enableBlocking, &syncedCount);
       if (hasReply) {
         localReply.Status = syncStatus;
         localReply.ActiveUsbVolumesCount = syncedCount;

@@ -60,6 +60,12 @@ typedef enum _DLP_VOLUME_TYPE {
   ((DLP_VOLUME_TYPE)((state64) & DLP_VOL_TYPE_MASK))
 #define DLP_EXTRACT_ENABLED(state64) (((state64) & DLP_VOL_PROT_ENABLED) != 0)
 
+// Atomic 64-bit snapshot of global F1 policy: Generation (high 32) + Enable (bit 0)
+#define DLP_PACK_GLOBAL_POLICY(enabled, gen)                                   \
+  ((LONG64)(((ULONG64)(ULONG)(gen) << 32) | ((enabled) ? 1ULL : 0ULL)))
+#define DLP_GLOBAL_EXTRACT_GEN(state64) ((LONG)((state64) >> 32))
+#define DLP_GLOBAL_EXTRACT_ENABLED(state64) (((state64) & 1ULL) != 0)
+
 //
 // Cấu trúc Context gắn vào từng Volume (Volume Context)
 // Single Source of Truth: CombinedPolicyState 64-bit là nguồn thẩm quyền duy
@@ -86,6 +92,7 @@ typedef struct _USB_VOLUME_CONTEXT {
   volatile LONG ClassificationRetries; // Số lần thử IOCTL thất bại (giới hạn
                                        // tối đa 3 lần để tránh lặp vô hạn)
   volatile ULONG BusType; // STORAGE_BUS_TYPE (BusTypeUsb = 7, etc.)
+  volatile LONG IsRemovableMedia; // 1 = FILE_REMOVABLE_MEDIA detected non-blockingly, 0 = otherwise
   // Feature 5: origin/identity gắn với incarnation (volume context) này.
   // Identity được ghi một lần trong worker, công bố bằng InterlockedExchange.
   volatile LONG F5Origin;
@@ -122,6 +129,7 @@ typedef struct _DLP_GLOBAL_DATA {
   // Feature 2: USB Execution Protection
   volatile LONG EnableUsbExecutionBlock;
   volatile LONG DeniedUsbExecutions;
+  volatile LONG DeniedPeExecutions;
   volatile LONG DeniedScriptExecutions; // V3.3: Số lượt chặn Script Host (.bat,
                                         // .cmd, .ps1, .vbs...)
   volatile LONG ExecutionVolumeLookupFailures; // Số lần không lấy được volume
@@ -135,6 +143,8 @@ typedef struct _DLP_GLOBAL_DATA {
   volatile LONG
       PolicyGeneration; // Bộ đếm thế hệ chính sách (Generation Counter) để phát
                         // hiện race condition khi hot-plug
+  DECLSPEC_ALIGN(8)
+  volatile LONG64 GlobalPolicyState; // Snapshot 64-bit nguyên tử: Gen (high 32) | Enable (bit 0)
   KMUTEX PolicyMutex; // Kernel Mutex tuần tự hóa toàn bộ tiến trình cập nhật
                       // policy ở PASSIVE_LEVEL (không nâng IRQL lên APC_LEVEL)
 
@@ -179,6 +189,9 @@ DlpInstanceSetup(_In_ PCFLT_RELATED_OBJECTS FltObjects,
 NTSTATUS
 DlpInstanceQueryTeardown(_In_ PCFLT_RELATED_OBJECTS FltObjects,
                          _In_ FLT_INSTANCE_QUERY_TEARDOWN_FLAGS Flags);
+
+VOID DlpInstanceTeardownStart(_In_ PCFLT_RELATED_OBJECTS FltObjects,
+                              _In_ FLT_INSTANCE_TEARDOWN_FLAGS Flags);
 
 VOID DlpContextCleanup(_In_ PFLT_CONTEXT Context,
                        _In_ FLT_CONTEXT_TYPE ContextType);
@@ -230,6 +243,12 @@ FLT_PREOP_CALLBACK_STATUS
 DlpPreRead(_Inout_ PFLT_CALLBACK_DATA Data,
            _In_ PCFLT_RELATED_OBJECTS FltObjects,
            _Flt_CompletionContext_Outptr_ PVOID *CompletionContext);
+
+FLT_PREOP_CALLBACK_STATUS
+DlpPreAcquireForSectionSynchronization(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext);
 
 // F5: nhận diện và kiểm soát độc lập với trạng thái F1/F2.
 VOID DlpF5Initialize(VOID);

@@ -16,13 +16,15 @@ CompileFlags:
     - -DNTDDI_VERSION=0xA000010
     - -DDEPRECATE_DDK_FUNCTIONS=1
     - -D_CRT_SECURE_NO_WARNINGS
-    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Driver/Core
-    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Driver/Features/DataLeak
-    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Driver/Features/ExecutionControl
-    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Common
+    - -IDriver-NCS/Driver/Core
+    - -IDriver-NCS/Driver/Features/DataLeak
+    - -IDriver-NCS/Driver/Features/ExecutionControl
+    - -IDriver-NCS/Driver/Features/UsbAllowlist
+    - -IDriver-NCS/Common
     - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/km
-    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared
     - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/km/crt
+    - -IC:/Users/Admin/.windows_sdk/10/Include/10.0.26100.0/shared
+    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared
     - -Wno-pragma-pack
     - -Wno-ignored-attributes
     - -Wno-unknown-pragmas
@@ -50,10 +52,10 @@ CompileFlags:
     - -D_UNICODE
     - -DUNICODE
     - -D_WIN32_WINNT=0x0A00
-    - -IC:/Users/Admin/OneDrive/Desktop/Driver/Driver-NCS/Common
-    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um
-    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/shared
-    - -IC:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/ucrt
+    - -IDriver-NCS/Common
+    - -IC:/Users/Admin/.windows_sdk/10/Include/10.0.26100.0/um
+    - -IC:/Users/Admin/.windows_sdk/10/Include/10.0.26100.0/shared
+    - -IC:/Users/Admin/.windows_sdk/10/Include/10.0.26100.0/ucrt
     - -Wno-microsoft-enum-value
     - -Wno-unknown-pragmas
 Diagnostics:

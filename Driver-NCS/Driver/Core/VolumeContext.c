@@ -234,6 +234,11 @@ DlpRegisterUsbVolumeName(
         return;
     }
 
+    size_t nameLen = 0;
+    if (!NT_SUCCESS(RtlStringCchLengthW(VolumeName, 64, &nameLen)) || nameLen == 0) {
+        return;
+    }
+
     ExAcquireFastMutex(&g_DlpData.VolumeListLock);
 
     // Kiểm tra xem đã đăng ký trước đó chưa
@@ -244,18 +249,83 @@ DlpRegisterUsbVolumeName(
         }
     }
 
-    if (g_DlpData.ProtectedVolumeCount < DLP_MAX_PROTECTED_VOLUMES) {
-        RtlStringCchCopyW(
-            g_DlpData.ProtectedVolumes[g_DlpData.ProtectedVolumeCount],
-            64,
-            VolumeName
-        );
-        g_DlpData.ProtectedVolumeCount++;
-        DbgPrint("[DLP] Da dang ky USB Volume tu UserMode: %ws (Tong so: %u)\n",
-            VolumeName, g_DlpData.ProtectedVolumeCount);
+    BOOLEAN listFull = (g_DlpData.ProtectedVolumeCount >= DLP_MAX_PROTECTED_VOLUMES);
+    if (!listFull) {
+        if (NT_SUCCESS(RtlStringCchCopyW(
+                g_DlpData.ProtectedVolumes[g_DlpData.ProtectedVolumeCount],
+                64,
+                VolumeName))) {
+            g_DlpData.ProtectedVolumeCount++;
+            DbgPrint("[DLP] Da dang ky USB Volume tu UserMode: %ws (Tong so: %u)\n",
+                VolumeName, g_DlpData.ProtectedVolumeCount);
+        }
     }
 
     ExReleaseFastMutex(&g_DlpData.VolumeListLock);
+
+    // Neu danh sach da day 16 muc, don cac volume da thao khoi he thong (ngoai lock)
+    // de tranh tran gioi han vinh vien qua thoi gian hoat dong dai.
+    if (listFull && g_DlpData.FilterHandle != NULL) {
+        WCHAR snapshot[DLP_MAX_PROTECTED_VOLUMES][64];
+        ULONG snapCount = 0;
+        BOOLEAN alive[DLP_MAX_PROTECTED_VOLUMES] = { 0 };
+
+        ExAcquireFastMutex(&g_DlpData.VolumeListLock);
+        snapCount = g_DlpData.ProtectedVolumeCount;
+        if (snapCount > DLP_MAX_PROTECTED_VOLUMES) {
+            snapCount = DLP_MAX_PROTECTED_VOLUMES;
+        }
+        for (ULONG i = 0; i < snapCount; i++) {
+            RtlCopyMemory(snapshot[i], g_DlpData.ProtectedVolumes[i], sizeof(snapshot[i]));
+        }
+        ExReleaseFastMutex(&g_DlpData.VolumeListLock);
+
+        for (ULONG i = 0; i < snapCount; i++) {
+            PFLT_VOLUME probeVol = NULL;
+            if (NT_SUCCESS(DlpFindVolumeByName(snapshot[i], &probeVol)) && probeVol != NULL) {
+                alive[i] = TRUE;
+                FltObjectDereference(probeVol);
+            }
+        }
+
+        ExAcquireFastMutex(&g_DlpData.VolumeListLock);
+        ULONG writeIdx = 0;
+        for (ULONG i = 0; i < g_DlpData.ProtectedVolumeCount && i < DLP_MAX_PROTECTED_VOLUMES; i++) {
+            BOOLEAN keep = TRUE;
+            for (ULONG j = 0; j < snapCount; j++) {
+                if (!alive[j] && _wcsicmp(g_DlpData.ProtectedVolumes[i], snapshot[j]) == 0) {
+                    keep = FALSE;
+                    break;
+                }
+            }
+            if (keep) {
+                if (writeIdx != i) {
+                    RtlCopyMemory(g_DlpData.ProtectedVolumes[writeIdx],
+                                  g_DlpData.ProtectedVolumes[i],
+                                  sizeof(g_DlpData.ProtectedVolumes[writeIdx]));
+                }
+                writeIdx++;
+            }
+        }
+        g_DlpData.ProtectedVolumeCount = writeIdx;
+
+        BOOLEAN alreadyPresent = FALSE;
+        for (ULONG i = 0; i < g_DlpData.ProtectedVolumeCount; i++) {
+            if (_wcsicmp(g_DlpData.ProtectedVolumes[i], VolumeName) == 0) {
+                alreadyPresent = TRUE;
+                break;
+            }
+        }
+        if (!alreadyPresent && g_DlpData.ProtectedVolumeCount < DLP_MAX_PROTECTED_VOLUMES) {
+            if (NT_SUCCESS(RtlStringCchCopyW(
+                    g_DlpData.ProtectedVolumes[g_DlpData.ProtectedVolumeCount],
+                    64,
+                    VolumeName))) {
+                g_DlpData.ProtectedVolumeCount++;
+            }
+        }
+        ExReleaseFastMutex(&g_DlpData.VolumeListLock);
+    }
 
     // At PASSIVE_LEVEL on the command-port worker: refresh an already attached
     // volume context immediately mà không mở volume (dùng DlpFindVolumeByName).
@@ -564,7 +634,10 @@ typedef struct _DLP_STORAGE_IOCTL_CONTEXT {
     KEVENT Event;
     IO_STATUS_BLOCK IoStatus;
     STORAGE_PROPERTY_QUERY Query;
-    STORAGE_DEVICE_DESCRIPTOR Descriptor;
+    union {
+        STORAGE_DEVICE_DESCRIPTOR Descriptor;
+        UCHAR DescriptorBuffer[sizeof(STORAGE_DEVICE_DESCRIPTOR) + 256];
+    } Output;
     volatile LONG Lock;
 } DLP_STORAGE_IOCTL_CONTEXT, *PDLP_STORAGE_IOCTL_CONTEXT;
 
@@ -640,8 +713,8 @@ DlpQueryStorageBusType(
         DiskDeviceObject,
         &ctx->Query,
         sizeof(ctx->Query),
-        &ctx->Descriptor,
-        sizeof(ctx->Descriptor),
+        ctx->Output.DescriptorBuffer,
+        sizeof(ctx->Output.DescriptorBuffer),
         FALSE,
         &ctx->Event,
         &ctx->IoStatus
@@ -699,13 +772,14 @@ DlpQueryStorageBusType(
         }
     }
 
-    if (NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
         ULONG_PTR requiredBytes =
             FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, BusType) +
-            sizeof(ctx->Descriptor.BusType);
+            sizeof(ctx->Output.Descriptor.BusType);
 
         if (ctx->IoStatus.Information >= requiredBytes) {
-            *OutBusType = ctx->Descriptor.BusType;
+            *OutBusType = ctx->Output.Descriptor.BusType;
+            status = STATUS_SUCCESS;
         } else {
             status = STATUS_INFO_LENGTH_MISMATCH;
         }
@@ -719,15 +793,20 @@ DlpQueryStorageBusType(
 // Phân loại VolumeType hoàn toàn Non-blocking (0ms, không IRP, không chờ I/O)
 // Tuyệt đối an toàn cho DlpInstanceSetup theo chuẩn Microsoft WDK
 //
-DLP_VOLUME_TYPE
-DlpClassifyVolumeNonBlocking(
-    _In_ PFLT_VOLUME Volume
+static DLP_VOLUME_TYPE
+DlpClassifyVolumeNonBlockingEx(
+    _In_ PFLT_VOLUME Volume,
+    _Out_opt_ PBOOLEAN OutIsRemovableMedia
 )
 {
     NTSTATUS status;
     PDEVICE_OBJECT diskDeviceObject = NULL;
     BOOLEAN stackHasUsb = FALSE;
     BOOLEAN stackHasInternal = FALSE;
+
+    if (OutIsRemovableMedia != NULL) {
+        *OutIsRemovableMedia = FALSE;
+    }
 
     status = FltGetDiskDeviceObject(Volume, &diskDeviceObject);
     if (!NT_SUCCESS(status) || diskDeviceObject == NULL) {
@@ -747,15 +826,18 @@ DlpClassifyVolumeNonBlocking(
         } else if (!isRemovableMedia && DlpIsInternalStorageDriver(baseDev->DriverObject)) {
             stackHasInternal = TRUE;
         }
-        ObDereferenceObject(baseDev);
     }
 
-    // 2. Duyệt toàn bộ Device Stack xuống driver tầng dưới (Non-blocking)
+    // 2. Duyệt Device Stack xuống driver tầng dưới (dừng trước baseDev đã kiểm tra)
     if (!stackHasUsb && !stackHasInternal) {
         PDEVICE_OBJECT currentDev = diskDeviceObject;
         ObReferenceObject(currentDev);
 
         while (currentDev != NULL) {
+            if (currentDev == baseDev) {
+                ObDereferenceObject(currentDev);
+                break;
+            }
             if (BooleanFlagOn(currentDev->Characteristics, FILE_REMOVABLE_MEDIA)) {
                 isRemovableMedia = TRUE;
             }
@@ -775,7 +857,14 @@ DlpClassifyVolumeNonBlocking(
         }
     }
 
+    if (baseDev != NULL) {
+        ObDereferenceObject(baseDev);
+    }
     ObDereferenceObject(diskDeviceObject);
+
+    if (OutIsRemovableMedia != NULL) {
+        *OutIsRemovableMedia = isRemovableMedia;
+    }
 
     if (stackHasUsb) {
         return DlpVolumeUsb;
@@ -786,6 +875,14 @@ DlpClassifyVolumeNonBlocking(
     }
 
     return DlpVolumeUnknown;
+}
+
+DLP_VOLUME_TYPE
+DlpClassifyVolumeNonBlocking(
+    _In_ PFLT_VOLUME Volume
+)
+{
+    return DlpClassifyVolumeNonBlockingEx(Volume, NULL);
 }
 
 //
@@ -970,6 +1067,39 @@ VOID DlpClassificationQueueStop(VOID)
     }
 }
 
+VOID DlpInstanceTeardownStart(
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_ FLT_INSTANCE_TEARDOWN_FLAGS Flags
+)
+{
+    UNREFERENCED_PARAMETER(Flags);
+
+    LIST_ENTRY abandoned;
+    KIRQL oldIrql;
+    InitializeListHead(&abandoned);
+
+    KeAcquireSpinLock(&g_DlpClassifyLock, &oldIrql);
+    PLIST_ENTRY cur = g_DlpClassifyWaiting.Flink;
+    while (cur != &g_DlpClassifyWaiting) {
+        PLIST_ENTRY next = cur->Flink;
+        PDLP_ASYNC_CLASSIFY_CONTEXT job = CONTAINING_RECORD(
+            cur, DLP_ASYNC_CLASSIFY_CONTEXT, QueueLink);
+        if (job->Instance == FltObjects->Instance) {
+            RemoveEntryList(cur);
+            InsertTailList(&abandoned, cur);
+            --g_DlpClassifyQueued;
+        }
+        cur = next;
+    }
+    KeReleaseSpinLock(&g_DlpClassifyLock, oldIrql);
+
+    while (!IsListEmpty(&abandoned)) {
+        PDLP_ASYNC_CLASSIFY_CONTEXT job = CONTAINING_RECORD(
+            RemoveHeadList(&abandoned), DLP_ASYNC_CLASSIFY_CONTEXT, QueueLink);
+        DlpClassifyDiscardJob(job);
+    }
+}
+
 //
 // Cam kết phân loại loại Volume có kiểm soát Policy Generation (CAS Loop)
 // Caller BẮT BUỘC phải giữ g_DlpData.PolicyMutex để đảm bảo toàn vẹn thế hệ chính sách.
@@ -1039,6 +1169,10 @@ DlpAsyncClassifyWorker(
         DLP_VOLUME_TYPE cachedType = DLP_EXTRACT_TYPE(cachedState);
         NTSTATUS status;
 
+        if (BooleanFlagOn(asyncCtx->DiskDeviceObject->Characteristics, FILE_REMOVABLE_MEDIA)) {
+            InterlockedExchange(&volCtx->IsRemovableMedia, 1);
+        }
+
         // When the USBSTOR/UASP stack fast-path has ALREADY identified USB,
         // do not delay a PnP identity query by a second storage IOCTL (up to
         // 3 seconds). The same USB evidence is used by the existing F1 path.
@@ -1054,6 +1188,7 @@ DlpAsyncClassifyWorker(
         // already be active when the GUI probes a newly mounted drive; reuse
         // that worker so the identity cannot stay at 'unknown' indefinitely.
         // Never touch the registry/storage stack in InstanceSetup or PreCreate.
+        BOOLEAN retryCounted = FALSE;
         LONG f5Origin = InterlockedCompareExchange(&volCtx->F5Origin, 0, 0);
         if ((f5Origin == DlpF5OriginUnknown ||
              f5Origin == DlpF5OriginUsb) &&
@@ -1067,13 +1202,20 @@ DlpAsyncClassifyWorker(
                     DlpF5OriginUsb &&
                 InterlockedCompareExchange(&volCtx->F5IdentityState, 0, 0) == 0) {
                 LONG attempts = InterlockedIncrement(&volCtx->ClassificationRetries);
+                retryCounted = TRUE;
                 if (attempts >= 3) {
                     InterlockedExchange(&volCtx->F5IdentityState, 3);
                 }
             }
+        } else {
+            LONG fallbackState = (f5Origin == DlpF5OriginOutOfScope ||
+                                  f5Origin == DlpF5OriginVerifiedInternal) ? 3 : 0;
+            InterlockedCompareExchange(&volCtx->F5IdentityState, fallbackState, 1);
         }
 
         if (NT_SUCCESS(status) && busType != BusTypeUnknown) {
+
+            InterlockedExchange((volatile LONG *)&volCtx->BusType, (LONG)busType);
 
             KeWaitForSingleObject(&g_DlpData.PolicyMutex, Executive, KernelMode, FALSE, NULL);
 
@@ -1084,7 +1226,6 @@ DlpAsyncClassifyWorker(
             DLP_VOLUME_TYPE newType = (busType == BusTypeUsb) ? DlpVolumeUsb : DlpVolumeInternal;
 
             DlpCommitClassifiedTypeLocked(volCtx, newType, generation, masterEnabled);
-            volCtx->BusType = (ULONG)busType;
 
             KeReleaseMutex(&g_DlpData.PolicyMutex, FALSE);
 
@@ -1095,14 +1236,16 @@ DlpAsyncClassifyWorker(
                 generation,
                 (newType == DlpVolumeUsb && masterEnabled) ? 1 : 0);
         } else {
-            // Tăng bộ đếm retry nếu không phân loại được (tối đa 3 lần)
-            LONG attempts = InterlockedIncrement(&volCtx->ClassificationRetries);
+            // Tăng bộ đếm retry tối đa 1 lần mỗi lượt worker nếu không phân loại được (giới hạn 3 lần)
+            LONG attempts = retryCounted
+                ? InterlockedCompareExchange(&volCtx->ClassificationRetries, 0, 0)
+                : InterlockedIncrement(&volCtx->ClassificationRetries);
             if (attempts >= 3 &&
-                InterlockedCompareExchange(&volCtx->F5IdentityState, 0, 0) == 0) {
+                InterlockedCompareExchange(&volCtx->F5IdentityState, 0, 0) <= 1) {
                 InterlockedExchange(&volCtx->F5IdentityState, 3);
             }
             DbgPrint("[DLP] ASYNC WORKER: Volume %ws khong xac minh duoc BusType (status=0x%08X, retries=%d)\n",
-                volCtx->VolumeName, status, volCtx->ClassificationRetries);
+                volCtx->VolumeName, status, attempts);
         }
 
         // Luôn đặt lại cờ ClassificationPending ở mọi đường hoàn tất
@@ -1171,18 +1314,38 @@ DlpQueueClassificationWorkerIfUnknown(
     }
     if (needsF5 &&
         InterlockedCompareExchange(&VolCtx->F5IdentityState, 1, 0) != 0) {
-        // F5 already resolved or another worker owns the identity.
-        InterlockedExchange(&VolCtx->ClassificationPending, 0);
-        return;
+        // F5 already resolved or another worker owns the identity; still proceed if F1 needs classification.
+        needsF5 = FALSE;
+        if (DLP_EXTRACT_TYPE(currentState) != DlpVolumeUnknown) {
+            InterlockedExchange(&VolCtx->ClassificationPending, 0);
+            return;
+        }
     }
 
     PDEVICE_OBJECT diskDev = NULL;
     NTSTATUS status = FltGetDiskDeviceObject(FltObjects->Volume, &diskDev);
     if (!NT_SUCCESS(status) || diskDev == NULL) {
-        InterlockedIncrement(&VolCtx->ClassificationRetries);
+        LONG attempts = InterlockedIncrement(&VolCtx->ClassificationRetries);
+        LONG nextF5State = (attempts >= 3) ? 3 : 0;
+        if (needsF5) {
+            InterlockedCompareExchange(&VolCtx->F5IdentityState, nextF5State, 1);
+        } else if (attempts >= 3) {
+            InterlockedCompareExchange(&VolCtx->F5IdentityState, 3, 0);
+        }
         InterlockedExchange(&VolCtx->ClassificationPending, 0);
-        InterlockedCompareExchange(&VolCtx->F5IdentityState, 0, 1);
         return;
+    }
+
+    if (BooleanFlagOn(diskDev->Characteristics, FILE_REMOVABLE_MEDIA)) {
+        InterlockedExchange(&VolCtx->IsRemovableMedia, 1);
+    } else {
+        PDEVICE_OBJECT baseDev = IoGetDeviceAttachmentBaseRef(diskDev);
+        if (baseDev != NULL) {
+            if (BooleanFlagOn(baseDev->Characteristics, FILE_REMOVABLE_MEDIA)) {
+                InterlockedExchange(&VolCtx->IsRemovableMedia, 1);
+            }
+            ObDereferenceObject(baseDev);
+        }
     }
 
 #pragma warning(suppress: 6014) // Ownership transferred to DlpAsyncClassifyWorker via FltQueueGenericWorkItem
@@ -1274,7 +1437,6 @@ DlpInstanceSetup(
     NTSTATUS status;
     PUSB_VOLUME_CONTEXT volContext = NULL;
     DLP_VOLUME_TYPE volType = DlpVolumeUnknown;
-    LONG globalEnable = 0;
 
     //
     // Cấp phát Volume Context để lưu trạng thái
@@ -1293,23 +1455,37 @@ DlpInstanceSetup(
 
     RtlZeroMemory(volContext, USB_VOLUME_CONTEXT_SIZE);
 
-    // Lấy tên volume an toàn từ UNICODE_STRING để phục vụ logging và so khớp
-    UCHAR volPropBuffer[sizeof(FLT_VOLUME_PROPERTIES) + 512];
-    PFLT_VOLUME_PROPERTIES volProp = (PFLT_VOLUME_PROPERTIES)volPropBuffer;
-    ULONG lenRet = 0;
+    // Lấy tên và thuộc tính volume động (không cố định 512B trên stack).
+    PFLT_VOLUME_PROPERTIES volProp = NULL;
+    ULONG propsNeeded = 0;
     BOOLEAN gotVolProps = FALSE;
-    RtlZeroMemory(volPropBuffer, sizeof(volPropBuffer));
+    DEVICE_TYPE effDeviceType = VolumeDeviceType;
+    ULONG devChars = 0;
 
-    if (NT_SUCCESS(FltGetVolumeProperties(FltObjects->Volume, volProp, sizeof(volPropBuffer), &lenRet))) {
-        gotVolProps = TRUE;
-        if (volProp->RealDeviceName.Buffer != NULL && volProp->RealDeviceName.Length != 0) {
-            ULONG charsToCopy = volProp->RealDeviceName.Length / sizeof(WCHAR);
-            const ULONG maxChars = (sizeof(volContext->VolumeName) / sizeof(WCHAR)) - 1;
-            if (charsToCopy > maxChars) {
-                charsToCopy = maxChars;
+    status = FltGetVolumeProperties(FltObjects->Volume, NULL, 0, &propsNeeded);
+    if ((status == STATUS_BUFFER_TOO_SMALL || status == STATUS_BUFFER_OVERFLOW) &&
+        propsNeeded >= sizeof(FLT_VOLUME_PROPERTIES)) {
+        volProp = (PFLT_VOLUME_PROPERTIES)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, propsNeeded, DLP_POOL_TAG);
+        if (volProp != NULL) {
+            if (NT_SUCCESS(FltGetVolumeProperties(FltObjects->Volume, volProp, propsNeeded, &propsNeeded))) {
+                gotVolProps = TRUE;
+                effDeviceType = volProp->DeviceType;
+                devChars = volProp->DeviceCharacteristics;
+                if (volProp->RealDeviceName.Buffer != NULL &&
+                    volProp->RealDeviceName.Length != 0 &&
+                    (volProp->RealDeviceName.Length % sizeof(WCHAR)) == 0) {
+                    ULONG charsToCopy = volProp->RealDeviceName.Length / sizeof(WCHAR);
+                    const ULONG maxChars = (sizeof(volContext->VolumeName) / sizeof(WCHAR)) - 1;
+                    if (charsToCopy <= maxChars) {
+                        RtlCopyMemory(volContext->VolumeName, volProp->RealDeviceName.Buffer,
+                                      charsToCopy * sizeof(WCHAR));
+                        volContext->VolumeName[charsToCopy] = L'\0';
+                    }
+                }
             }
-            RtlCopyMemory(volContext->VolumeName, volProp->RealDeviceName.Buffer, charsToCopy * sizeof(WCHAR));
-            volContext->VolumeName[charsToCopy] = L'\0';
+            ExFreePoolWithTag(volProp, DLP_POOL_TAG);
+            volProp = NULL;
         }
     }
 
@@ -1319,8 +1495,6 @@ DlpInstanceSetup(
     // (vì storage stack có thể chưa khởi tạo xong, dễ gây deadlock/BSOD).
     // Không tin tưởng mù quáng vào danh sách tên do UserMode gửi (Zero-Trust).
     //
-    DEVICE_TYPE effDeviceType = gotVolProps ? volProp->DeviceType : VolumeDeviceType;
-
     if (g_DlpData.SystemVolumeVerified &&
         volContext->VolumeName[0] != L'\0' &&
         _wcsicmp(volContext->VolumeName, g_DlpData.SystemVolumeName) == 0) {
@@ -1348,9 +1522,10 @@ DlpInstanceSetup(
     // ngăn ngừa triệt để nguy cơ chặn nhầm ổ hệ thống (C:) nếu UserMode/GUI gửi nhầm tên volume.
     //
 
-    // Đọc Policy Generation và chính sách toàn cục trước khi gán context
-    LONG genBefore = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
-    globalEnable = InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0);
+    // Đọc atomic snapshot (Generation + Enable) trước khi gán context
+    LONG64 gstateBefore = InterlockedCompareExchange64(&g_DlpData.GlobalPolicyState, 0, 0);
+    LONG genBefore = DLP_GLOBAL_EXTRACT_GEN(gstateBefore);
+    BOOLEAN globalEnable = DLP_GLOBAL_EXTRACT_ENABLED(gstateBefore);
     BOOLEAN enableProtection = (volType == DlpVolumeUsb && globalEnable);
 
     // Khởi tạo trạng thái 64-bit nguyên tử đúng cách theo yêu cầu WDK
@@ -1365,6 +1540,8 @@ DlpInstanceSetup(
     volContext->ClassificationPending = 0;
     volContext->ClassificationRetries = 0;
     volContext->BusType = 0;
+    volContext->IsRemovableMedia =
+        (gotVolProps && BooleanFlagOn(devChars, FILE_REMOVABLE_MEDIA)) ? 1 : 0;
     volContext->F5Origin = (volType == DlpVolumeInternal)
         ? DlpF5OriginOutOfScope : DlpF5OriginUnknown;
     volContext->F5IdentityState = 0;
@@ -1391,9 +1568,11 @@ DlpInstanceSetup(
         if (NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, (PFLT_CONTEXT*)&existingCtx))) {
             LONG64 state = InterlockedCompareExchange64(&existingCtx->CombinedPolicyState, 0, 0);
             if (DLP_EXTRACT_TYPE(state) == DlpVolumeUsb) {
-                LONG currentGen = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
-                LONG latestGlobal = InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0);
-                DlpApplyVolumePolicyWithGeneration(existingCtx, latestGlobal != 0, currentGen);
+                LONG64 gstateNow = InterlockedCompareExchange64(&g_DlpData.GlobalPolicyState, 0, 0);
+                DlpApplyVolumePolicyWithGeneration(
+                    existingCtx,
+                    DLP_GLOBAL_EXTRACT_ENABLED(gstateNow),
+                    DLP_GLOBAL_EXTRACT_GEN(gstateNow));
             }
             FltReleaseContext(existingCtx);
         }
@@ -1407,14 +1586,12 @@ DlpInstanceSetup(
 
     //
     // Post-Publish Policy Recheck với Generation Counter (Chống hoàn toàn Stale Overwrite):
-    // Đọc lại Generation hiện tại và áp dụng qua DlpApplyVolumePolicyWithGeneration.
-    // Nếu một luồng cập nhật chính sách khác đã chạy và gán thế hệ cao hơn, hàm sẽ tự động bỏ qua,
-    // không bao giờ cho phép một snapshot cũ ghi đè trạng thái chính sách mới!
+    // Đọc lại atomic snapshot GlobalPolicyState và áp dụng qua DlpApplyVolumePolicyWithGeneration.
     //
     if (volType == DlpVolumeUsb) {
-        LONG genAfter = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
-        LONG latestGlobal = InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0);
-        BOOLEAN shouldEnable = (latestGlobal != 0);
+        LONG64 gstateAfter = InterlockedCompareExchange64(&g_DlpData.GlobalPolicyState, 0, 0);
+        LONG genAfter = DLP_GLOBAL_EXTRACT_GEN(gstateAfter);
+        BOOLEAN shouldEnable = DLP_GLOBAL_EXTRACT_ENABLED(gstateAfter);
 
         DlpApplyVolumePolicyWithGeneration(volContext, shouldEnable, genAfter);
 
