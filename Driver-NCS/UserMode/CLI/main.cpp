@@ -1,6 +1,7 @@
 // clang-format off
 #include <windows.h>
 #include <fltUser.h>
+#include <cctype>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -19,7 +20,28 @@ typedef struct _DLP_MESSAGE_BUFFER {
 } DLP_MESSAGE_BUFFER, *PDLP_MESSAGE_BUFFER;
 
 HANDLE g_hPort = INVALID_HANDLE_VALUE;
-BOOL g_bRunning = TRUE;
+HANDLE g_hStopEvent = NULL;
+volatile BOOL g_bRunning = TRUE;
+CRITICAL_SECTION g_ConsoleLock;
+BOOL g_ConsoleLockInit = FALSE;
+
+struct ScopedConsoleLock {
+  ScopedConsoleLock() {
+    if (g_ConsoleLockInit)
+      EnterCriticalSection(&g_ConsoleLock);
+  }
+  ~ScopedConsoleLock() {
+    if (g_ConsoleLockInit)
+      LeaveCriticalSection(&g_ConsoleLock);
+  }
+};
+
+struct IosFmtGuard {
+  std::ios &stream;
+  std::ios::fmtflags flags;
+  explicit IosFmtGuard(std::ios &s) : stream(s), flags(s.flags()) {}
+  ~IosFmtGuard() { stream.flags(flags); }
+};
 
 static std::string WideToUtf8(const WCHAR *text) {
   if (text == NULL || text[0] == L'\0')
@@ -36,6 +58,31 @@ static std::string WideToUtf8(const WCHAR *text) {
   return result;
 }
 
+static bool TryResolveDriveVolume(const std::string &driveInput,
+                                  WCHAR (&driveLetter)[4],
+                                  WCHAR (&ntDevName)[128]) {
+  if (driveInput.empty())
+    return false;
+  if (!isalpha((unsigned char)driveInput[0]))
+    return false;
+  if (driveInput.size() == 2 && driveInput[1] != ':')
+    return false;
+  if (driveInput.size() == 3 &&
+      (driveInput[1] != ':' || (driveInput[2] != '\\' && driveInput[2] != '/')))
+    return false;
+  if (driveInput.size() > 3)
+    return false;
+
+  driveLetter[0] = (WCHAR)toupper((unsigned char)driveInput[0]);
+  driveLetter[1] = L':';
+  driveLetter[2] = L'\0';
+  driveLetter[3] = L'\0';
+  RtlZeroMemory(ntDevName, sizeof(ntDevName));
+  if (QueryDosDeviceW(driveLetter, ntDevName, _countof(ntDevName)) == 0)
+    return false;
+  return ntDevName[0] != L'\0';
+}
+
 //
 // Luồng nền liên tục lắng nghe cảnh báo từ Minifilter Driver
 //
@@ -43,18 +90,58 @@ DWORD WINAPI NotificationListenerThread(LPVOID lpParam) {
   UNREFERENCED_PARAMETER(lpParam);
 
   DLP_MESSAGE_BUFFER msgBuffer;
-  HRESULT hr;
+  OVERLAPPED ovlp = {};
+  ovlp.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (ovlp.hEvent == NULL)
+    return 1;
 
-  std::cout << "[CLI] Luong lang nghe canh bao tu Kernel da khoi dong.\n";
+  {
+    ScopedConsoleLock lock;
+    std::cout << "[CLI] Luong lang nghe canh bao tu Kernel da khoi dong.\n";
+  }
 
   while (g_bRunning) {
     RtlZeroMemory(&msgBuffer, sizeof(DLP_MESSAGE_BUFFER));
+    ResetEvent(ovlp.hEvent);
 
-    hr = FilterGetMessage(g_hPort, &msgBuffer.Header,
-                          sizeof(DLP_MESSAGE_BUFFER), NULL);
+    HRESULT hr = FilterGetMessage(g_hPort, &msgBuffer.Header,
+                                  sizeof(DLP_MESSAGE_BUFFER), &ovlp);
+
+    if (hr == HRESULT_FROM_WIN32(ERROR_IO_PENDING)) {
+      HANDLE waitHandles[2] = {g_hStopEvent, ovlp.hEvent};
+      DWORD waitCount = (g_hStopEvent != NULL) ? 2 : 1;
+      HANDLE *handlesPtr = (g_hStopEvent != NULL) ? waitHandles : &ovlp.hEvent;
+      DWORD waitRes =
+          WaitForMultipleObjects(waitCount, handlesPtr, FALSE, INFINITE);
+      if (g_hStopEvent != NULL && waitRes == WAIT_OBJECT_0) {
+        CancelIoEx(g_hPort, &ovlp);
+        DWORD drained = 0;
+        GetOverlappedResult(g_hPort, &ovlp, &drained, TRUE);
+        break;
+      } else if ((g_hStopEvent != NULL && waitRes == WAIT_OBJECT_0 + 1) ||
+                 (g_hStopEvent == NULL && waitRes == WAIT_OBJECT_0)) {
+        DWORD bytesTransferred = 0;
+        if (GetOverlappedResult(g_hPort, &ovlp, &bytesTransferred, FALSE)) {
+          hr = S_OK;
+        } else {
+          hr = HRESULT_FROM_WIN32(GetLastError());
+        }
+      } else {
+        CancelIoEx(g_hPort, &ovlp);
+        DWORD drained = 0;
+        GetOverlappedResult(g_hPort, &ovlp, &drained, TRUE);
+        break;
+      }
+    }
 
     if (hr == S_OK) {
       PDLP_NOTIFICATION_MSG notify = &msgBuffer.Notification;
+      notify->ProcessImageName[_countof(notify->ProcessImageName) - 1] = L'\0';
+      notify->TargetFilePath[_countof(notify->TargetFilePath) - 1] = L'\0';
+
+      ScopedConsoleLock lock;
+      IosFmtGuard fmtGuard(std::cout);
+      std::cout << std::dec;
 
       switch (notify->Type) {
 
@@ -164,25 +251,35 @@ DWORD WINAPI NotificationListenerThread(LPVOID lpParam) {
                   << notify->Type << "\n";
         break;
       }
-    } else if (hr == HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)) {
-      break; // Port da dong
+    } else if (hr == HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED) ||
+               hr == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) ||
+               hr == HRESULT_FROM_WIN32(ERROR_PIPE_NOT_CONNECTED) ||
+               hr == HRESULT_FROM_WIN32(ERROR_NO_DATA) ||
+               hr == (HRESULT)0xD0000037 ||
+               hr == (HRESULT)0xC0000037L) {
+      break; // Port da dong hoac driver ngat ket noi
     } else {
-      Sleep(500);
+      if (g_hStopEvent != NULL) {
+        if (WaitForSingleObject(g_hStopEvent, 500) == WAIT_OBJECT_0)
+          break;
+      } else {
+        Sleep(500);
+      }
     }
   }
 
+  CloseHandle(ovlp.hEvent);
   return 0;
 }
 
-void PrintVolumeStatus(const std::string &driveInput) {
-  if (driveInput.empty())
-    return;
-  WCHAR driveLetter[4] = {(WCHAR)toupper(driveInput[0]), L':', L'\0'};
-  WCHAR ntDevName[128] = {0};
-  if (QueryDosDeviceW(driveLetter, ntDevName, 128) == 0) {
-    std::cout << "[-] Khong tim thay thiet bi cho o dia: " << driveInput
+bool PrintVolumeStatus(const std::string &driveInput) {
+  WCHAR driveLetter[4] = {};
+  WCHAR ntDevName[128] = {};
+  if (!TryResolveDriveVolume(driveInput, driveLetter, ntDevName)) {
+    ScopedConsoleLock lock;
+    std::cout << "[-] Khong tim thay thiet bi hop le cho o dia: " << driveInput
               << "\n";
-    return;
+    return false;
   }
 
   DLP_COMMAND_MSG cmd = {};
@@ -190,13 +287,15 @@ void PrintVolumeStatus(const std::string &driveInput) {
   // Tên volume phải vừa hoàn toàn trong ABI 64 WCHAR; không được cắt ngắn rồi
   // truy vấn sai ổ đĩa.
   if (wcslen(ntDevName) >= _countof(cmd.VolumeDeviceName)) {
+    ScopedConsoleLock lock;
     std::cerr << "[-] Ten thiet bi volume dai hon gioi han giao thuc.\n";
-    return;
+    return false;
   }
   if (wcscpy_s(cmd.VolumeDeviceName, _countof(cmd.VolumeDeviceName),
                ntDevName) != 0) {
+    ScopedConsoleLock lock;
     std::cerr << "[-] Khong sao chep duoc ten volume.\n";
-    return;
+    return false;
   }
 
   DLP_COMMAND_REPLY reply = {0};
@@ -204,7 +303,15 @@ void PrintVolumeStatus(const std::string &driveInput) {
 
   HRESULT hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &bytesReturned);
-  if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+  ScopedConsoleLock lock;
+  IosFmtGuard fmtGuard(std::cout);
+  if (FAILED(hr) || bytesReturned < sizeof(reply)) {
+    std::cout << "[-] Truy van trang thai volume that bai (IPC). HRESULT: 0x"
+              << std::hex << (unsigned long)hr << " bytes=" << std::dec
+              << bytesReturned << "\n\n";
+    return false;
+  }
+  if (reply.Status == 0) {
     const char *busTypeName = "Unknown";
     if (reply.VolumeStatus.BusType == 7)
       busTypeName = "USB";
@@ -247,6 +354,7 @@ void PrintVolumeStatus(const std::string &driveInput) {
     std::cout << "DeniedReads     : " << reply.VolumeStatus.DeniedReads
               << " (Lop 2 - Read Blocked)\n";
     std::cout << "------------------------\n\n";
+    return true;
   } else {
     if ((ULONG)reply.Status == 0xC0000023 /* STATUS_BUFFER_TOO_SMALL */) {
       std::cout
@@ -265,13 +373,13 @@ void PrintVolumeStatus(const std::string &driveInput) {
                    "(STATUS_ACCESS_DENIED: 0xC0000022).\n\n";
     } else {
       std::cout << "[-] Truy van trang thai volume that bai. NTSTATUS: 0x"
-                << std::hex << (ULONG)reply.Status << " (HRESULT: 0x" << hr
-                << ")\n\n";
+                << std::hex << (ULONG)reply.Status << "\n\n";
     }
+    return false;
   }
 }
 
-void PrintExecutionPolicy() {
+bool PrintExecutionPolicy() {
   DLP_COMMAND_MSG cmd = {};
   cmd.Command = DlpCmdQueryExecutionPolicy;
 
@@ -280,7 +388,17 @@ void PrintExecutionPolicy() {
 
   HRESULT hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &bytesReturned);
-  if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+  ScopedConsoleLock lock;
+  IosFmtGuard fmtGuard(std::cout);
+  if (FAILED(hr) || bytesReturned < DLP_EXECUTION_POLICY_REPLY_V1_SIZE) {
+    std::cout << "[-] Truy van Feature 2 that bai (IPC). HRESULT: 0x"
+              << std::hex << (unsigned long)hr << " bytes=" << std::dec
+              << bytesReturned << "\n\n";
+    return false;
+  }
+  if (reply.Status == 0) {
+    const bool hasV2 = (bytesReturned >= DLP_EXECUTION_POLICY_REPLY_V2_SIZE);
+    const LONG deniedScript = hasV2 ? reply.DeniedScriptCount : 0;
     std::cout << "\n==========================================================="
                  "======\n";
     std::cout << " Driver-NCS V3.3 - UNIFIED USB EXECUTION PROTECTION\n";
@@ -292,7 +410,7 @@ void PrintExecutionPolicy() {
               << (reply.Enabled ? "Active (.exe, .com, .scr)" : "Inactive")
               << "\n";
     std::cout << " Script Host Guard   : "
-              << ((reply.Enabled && reply.Reserved[2])
+              << ((hasV2 && reply.Enabled && reply.Reserved[2])
                       ? "Active (.bat, .cmd, .ps1, .vbs, .js)"
                       : "Inactive")
               << "\n";
@@ -307,58 +425,84 @@ void PrintExecutionPolicy() {
     std::cout << "-------------------------------------------------------------"
                  "----\n";
     std::cout << " So lan chan PE      : " << reply.DeniedProcessCount << "\n";
-    std::cout << " So lan chan Script  : " << reply.DeniedScriptCount << "\n";
+    std::cout << " So lan chan Script  : " << deniedScript << "\n";
     std::cout << " Tong so lan chan    : "
-              << (reply.DeniedProcessCount + reply.DeniedScriptCount) << "\n";
+              << (reply.DeniedProcessCount + deniedScript) << "\n";
     std::cout << "============================================================="
                  "====\n\n";
+    return true;
   } else {
-    std::cout << "[-] Truy van Feature 2 that bai. HRESULT: 0x" << std::hex
-              << hr << " Status: 0x" << (ULONG)reply.Status << "\n\n";
+    std::cout << "[-] Truy van Feature 2 that bai. NTSTATUS: 0x" << std::hex
+              << (ULONG)reply.Status << "\n\n";
+    return false;
   }
 }
 
-void SetExecutionPolicy(BOOL enable, BOOL strictMode) {
+bool SetExecutionPolicy(BOOL enable, BOOL strictMode) {
   DLP_COMMAND_MSG cmd = {};
   cmd.Command = DlpCmdSetExecutionPolicy;
-  cmd.EnableDlpBlocking = enable ? TRUE : FALSE;
-  cmd.BlockFileOpen = strictMode ? TRUE : FALSE;
+  cmd.EnableDlpBlocking = enable ? (BOOLEAN)TRUE : (BOOLEAN)FALSE;
+  cmd.BlockFileOpen = strictMode ? (BOOLEAN)TRUE : (BOOLEAN)FALSE;
 
   DLP_EXECUTION_POLICY_REPLY reply = {0};
   DWORD bytesReturned = 0;
 
   HRESULT hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &bytesReturned);
-  if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+  ScopedConsoleLock lock;
+  IosFmtGuard fmtGuard(std::cout);
+  if (FAILED(hr) || bytesReturned < DLP_EXECUTION_POLICY_REPLY_V1_SIZE) {
+    std::cout << "[-] Cap nhat Feature 2 that bai (IPC). Error: 0x"
+              << std::hex << (unsigned long)hr << " bytes=" << std::dec
+              << bytesReturned << "\n";
+    return false;
+  }
+  if (reply.Status == 0) {
+    const bool hasV2 = (bytesReturned >= DLP_EXECUTION_POLICY_REPLY_V2_SIZE);
+    const LONG deniedScript = hasV2 ? reply.DeniedScriptCount : 0;
     std::cout << "[+] Unified Execution Protection: "
               << (reply.Enabled ? "ON" : "OFF")
               << " | PE Guard: " << (reply.Enabled ? "Active" : "Inactive")
               << " | Script Guard: "
-              << ((reply.Enabled && reply.Reserved[2]) ? "Active" : "Inactive")
+              << ((hasV2 && reply.Enabled && reply.Reserved[2]) ? "Active"
+                                                                : "Inactive")
               << " | Mode: " << (reply.Reserved[0] ? "Strict" : "Permissive")
               << " | Denied PE: " << reply.DeniedProcessCount
-              << " | Denied Script: " << reply.DeniedScriptCount << "\n";
+              << " | Denied Script: " << deniedScript << "\n";
     if (strictMode && !reply.Reserved[0]) {
       std::cout << "[!] Luu y: Strict Mode khong duoc kich hoat vi System "
                    "Volume chua xac minh!\n";
     }
+    return true;
   } else {
-    std::cout << "[-] Cap nhat Feature 2 that bai. Error: 0x" << std::hex << hr
-              << "\n";
+    std::cout << "[-] Cap nhat Feature 2 that bai. NTSTATUS: 0x" << std::hex
+              << (ULONG)reply.Status << "\n";
+    return false;
   }
 }
 
 // F5: giao thuc rieng de giu binary compatibility voi GUI/CLI V3.3.
-// Ban prototype nay KHONG persist policy qua reboot.
 static bool SendF5Command(DLP_F5_COMMAND &cmd) {
   cmd.Version = DLP_F5_PROTOCOL_VERSION;
   DLP_F5_REPLY reply = {};
   DWORD returned = 0;
   HRESULT hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &returned);
-  if (FAILED(hr) || returned != sizeof(reply) || reply.Status != 0) {
-    std::cerr << "[-] Feature 5 command failed: HRESULT=0x" << std::hex
-              << static_cast<unsigned long>(hr) << " NTSTATUS=0x"
+  ScopedConsoleLock lock;
+  IosFmtGuard fmtGuardErr(std::cerr);
+  if (FAILED(hr) || returned != sizeof(reply)) {
+    std::cerr << "[-] Feature 5 command failed (IPC): HRESULT=0x" << std::hex
+              << static_cast<unsigned long>(hr) << " bytes=" << std::dec
+              << returned << "\n";
+    return false;
+  }
+  if (reply.Version != DLP_F5_PROTOCOL_VERSION) {
+    std::cerr << "[-] Feature 5 protocol version mismatch: " << reply.Version
+              << "\n";
+    return false;
+  }
+  if (reply.Status != 0) {
+    std::cerr << "[-] Feature 5 command failed: NTSTATUS=0x" << std::hex
               << static_cast<unsigned long>(reply.Status) << std::dec << "\n";
     return false;
   }
@@ -374,6 +518,7 @@ static bool SendF5Command(DLP_F5_COMMAND &cmd) {
               << " identity-state=" << reply.IdentityState
               << " approved=" << (reply.Approved ? "YES" : "NO") << "\n";
     if (reply.IdentityState == 2) {
+      reply.Identity[_countof(reply.Identity) - 1] = L'\0';
       std::cout << "PnP identity: " << WideToUtf8(reply.Identity) << "\n";
     } else {
       std::cout << "Identity not available: access a file to start "
@@ -385,24 +530,28 @@ static bool SendF5Command(DLP_F5_COMMAND &cmd) {
 
 static bool RunF5Cli(int argc, char *argv[]) {
   DLP_F5_COMMAND cmd = {};
-  if (argc >= 3 && _stricmp(argv[2], "status") == 0) {
+  if (argc == 3 && _stricmp(argv[2], "status") == 0) {
     cmd.Command = DlpCmdF5Query;
-  } else if (argc >= 4 && _stricmp(argv[2], "inspect") == 0) {
-    WCHAR driveName[3] = {static_cast<WCHAR>(toupper(argv[3][0])), L':', 0};
+  } else if (argc == 4 && _stricmp(argv[2], "inspect") == 0) {
+    WCHAR driveName[4] = {};
     WCHAR target[128] = {};
-    if (argv[3][0] == '\0' || QueryDosDeviceW(driveName, target, 128) == 0 ||
+    if (!TryResolveDriveVolume(argv[3], driveName, target) ||
         wcslen(target) >= _countof(cmd.VolumeDeviceName)) {
       std::cerr << "[-] Invalid drive or unresolved volume.\n";
       return false;
     }
     wcscpy_s(cmd.VolumeDeviceName, _countof(cmd.VolumeDeviceName), target);
     cmd.Command = DlpCmdF5InspectVolume;
-  } else if (argc >= 4 &&
+  } else if (argc == 4 &&
              (_stricmp(argv[2], "approve") == 0 ||
               _stricmp(argv[2], "revoke") == 0)) {
+    if (argv[3][0] == '\0') {
+      std::cerr << "[-] Empty identity.\n";
+      return false;
+    }
     const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                            argv[3], -1, NULL, 0);
-    if (required <= 0 || required > DLP_F5_ID_CHARS ||
+                                             argv[3], -1, NULL, 0);
+    if (required <= 1 || required > DLP_F5_ID_CHARS ||
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, argv[3], -1,
                             cmd.Identity, DLP_F5_ID_CHARS) == 0) {
       std::cerr << "[-] Identity too long or not valid UTF-8.\n";
@@ -412,12 +561,16 @@ static bool RunF5Cli(int argc, char *argv[]) {
                       ? DlpCmdF5Approve : DlpCmdF5Revoke;
   } else if (argc >= 4 && _stricmp(argv[2], "mode") == 0) {
     cmd.Command = DlpCmdF5SetMode;
-    if (_stricmp(argv[3], "disabled") == 0) cmd.Mode = DlpF5Disabled;
-    else if (_stricmp(argv[3], "audit") == 0) cmd.Mode = DlpF5Audit;
-    else if (_stricmp(argv[3], "enforce") == 0 && argc >= 5 &&
-             _stricmp(argv[4], "--vm") == 0) cmd.Mode = DlpF5Enforce;
+    if (argc == 4 && _stricmp(argv[3], "disabled") == 0)
+      cmd.Mode = DlpF5Disabled;
+    else if (argc == 4 && _stricmp(argv[3], "audit") == 0)
+      cmd.Mode = DlpF5Audit;
+    else if (argc == 5 && _stricmp(argv[3], "enforce") == 0 &&
+             _stricmp(argv[4], "--vm") == 0)
+      cmd.Mode = DlpF5Enforce;
     else {
-      std::cerr << "[-] Only use 'enforce --vm' inside an isolated VM.\n";
+      std::cerr << "[-] Usage: DlpCli.exe f5 mode disabled|audit|enforce --vm "
+                   "(only use 'enforce --vm' inside an isolated VM).\n";
       return false;
     }
   } else {
@@ -427,6 +580,12 @@ static bool RunF5Cli(int argc, char *argv[]) {
     return false;
   }
   return SendF5Command(cmd);
+}
+
+static void PrintCliUsage() {
+  std::cerr << "Usage: DlpCli.exe [status [E:] | querystatus [E:] | "
+               "set <1|2> | mode <1|2> | on | off | readonly | lockdown | "
+               "exec <status | on [strict] | off> | f5 ...]\n";
 }
 
 int main(int argc, char *argv[]) {
@@ -442,8 +601,9 @@ int main(int argc, char *argv[]) {
       FilterConnectCommunicationPort(DLP_PORT_NAME, 0, NULL, 0, NULL, &g_hPort);
 
   if (FAILED(hr)) {
+    IosFmtGuard fmtGuardErr(std::cerr);
     std::cerr << "[-] Khong the ket noi toi Driver! Error code: 0x" << std::hex
-              << hr << "\n";
+              << (unsigned long)hr << "\n";
     std::cerr << "    Hay dam bao ban da cai dat va start driver: 'fltmc load "
                  "DlpMinifilter'\n";
     std::cerr << "    (Chay Command Prompt duoi quyen Administrator)\n";
@@ -466,59 +626,77 @@ int main(int argc, char *argv[]) {
       CloseHandle(g_hPort);
       return succeeded ? 0 : 1;
     } else if (_stricmp(argv[1], "querystatus") == 0 ||
-        _stricmp(argv[1], "status") == 0) {
-      std::string targetDrive = (argc >= 3) ? argv[2] : "E:";
-      PrintVolumeStatus(targetDrive);
+               _stricmp(argv[1], "status") == 0) {
+      if (argc > 3) {
+        std::cerr << "[-] Su dung: DlpCli.exe " << argv[1] << " [E:]\n";
+        CloseHandle(g_hPort);
+        return 1;
+      }
+      std::string targetDrive = (argc == 3) ? argv[2] : "E:";
+      const bool ok = PrintVolumeStatus(targetDrive);
       CloseHandle(g_hPort);
-      return 0;
+      return ok ? 0 : 1;
     } else if (_stricmp(argv[1], "exec") == 0) {
-      if (argc >= 3 && _stricmp(argv[2], "status") == 0) {
-        PrintExecutionPolicy();
-      } else if (argc >= 3 && _stricmp(argv[2], "on") == 0) {
-        BOOL strict = (argc >= 4 && _stricmp(argv[3], "strict") == 0);
-        SetExecutionPolicy(TRUE, strict);
-      } else if (argc >= 3 && _stricmp(argv[2], "off") == 0) {
-        SetExecutionPolicy(FALSE, FALSE);
+      bool ok = false;
+      if (argc == 3 && _stricmp(argv[2], "status") == 0) {
+        ok = PrintExecutionPolicy();
+      } else if (argc == 3 && _stricmp(argv[2], "on") == 0) {
+        ok = SetExecutionPolicy(TRUE, FALSE);
+      } else if (argc == 4 && _stricmp(argv[2], "on") == 0 &&
+                 _stricmp(argv[3], "strict") == 0) {
+        ok = SetExecutionPolicy(TRUE, TRUE);
+      } else if (argc == 3 && _stricmp(argv[2], "off") == 0) {
+        ok = SetExecutionPolicy(FALSE, FALSE);
       } else {
-        std::cout << "Su dung: DlpCli.exe exec [status | on [strict] | off]\n";
+        std::cerr << "Su dung: DlpCli.exe exec [status | on [strict] | off]\n";
+        ok = false;
       }
       CloseHandle(g_hPort);
-      return 0;
+      return ok ? 0 : 1;
     } else if (_stricmp(argv[1], "set") == 0 ||
                _stricmp(argv[1], "mode") == 0 ||
                _stricmp(argv[1], "lockdown") == 0 ||
                _stricmp(argv[1], "readonly") == 0 ||
                _stricmp(argv[1], "on") == 0 || _stricmp(argv[1], "off") == 0) {
-      int mode = 1;
-      if (_stricmp(argv[1], "lockdown") == 0) {
+      int mode = 0;
+      if (_stricmp(argv[1], "lockdown") == 0 && argc == 2) {
         std::cout << "[i] Total Lockdown da duoc loai bo; he thong tu dong "
                      "chuyen sang Che do Chong ghi USB (Read-Only).\n";
         mode = 1;
-      } else if (_stricmp(argv[1], "readonly") == 0 ||
-                 _stricmp(argv[1], "on") == 0) {
+      } else if ((_stricmp(argv[1], "readonly") == 0 ||
+                  _stricmp(argv[1], "on") == 0) &&
+                 argc == 2) {
         mode = 1;
-      } else if (_stricmp(argv[1], "off") == 0) {
+      } else if (_stricmp(argv[1], "off") == 0 && argc == 2) {
         mode = 2;
-      } else if (argc >= 3) {
-        mode = atoi(argv[2]);
+      } else if ((_stricmp(argv[1], "set") == 0 ||
+                  _stricmp(argv[1], "mode") == 0) &&
+                 argc == 3) {
+        if (strcmp(argv[2], "1") == 0)
+          mode = 1;
+        else if (strcmp(argv[2], "2") == 0)
+          mode = 2;
+      }
+
+      if (mode != 1 && mode != 2) {
+        std::cerr << "[-] Tham so khong hop le. Su dung: DlpCli.exe "
+                     "[set <1|2> | mode <1|2> | on | off | readonly]\n";
+        CloseHandle(g_hPort);
+        return 1;
       }
 
       DLP_COMMAND_MSG cmd = {};
       cmd.Command = DlpCmdSetPolicy;
-      if (mode == 1) {
-        cmd.EnableDlpBlocking = TRUE;
-        cmd.BlockFileOpen = FALSE;
-      } else {
-        cmd.EnableDlpBlocking = FALSE;
-        cmd.BlockFileOpen = FALSE;
-      }
+      cmd.EnableDlpBlocking = (mode == 1) ? (BOOLEAN)TRUE : (BOOLEAN)FALSE;
+      cmd.BlockFileOpen = FALSE;
 
       DLP_COMMAND_REPLY reply = {0};
       DWORD bytesReturned = 0;
       hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply),
                              &bytesReturned);
-      if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) &&
-          reply.Status == 0) {
+      const bool ok =
+          SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0;
+      if (ok) {
         if (mode == 1) {
           std::cout << "[+] Da BAT bao ve: CHE DO CHONG GHI USB (Read-Only - "
                        "Cho doc, chan sua/luu/xoa/file tam)!\n";
@@ -526,36 +704,54 @@ int main(int argc, char *argv[]) {
           std::cout << "[+] Da TAT bao ve DLP!\n";
         }
       } else {
-        std::cout << "[-] Gui chinh sach that bai. Error: 0x" << std::hex << hr
-                  << "\n";
+        IosFmtGuard fmtGuardErr(std::cerr);
+        std::cerr << "[-] Gui chinh sach that bai. HRESULT: 0x" << std::hex
+                  << (unsigned long)hr << " NTSTATUS: 0x"
+                  << (unsigned long)reply.Status << "\n";
       }
       CloseHandle(g_hPort);
-      return 0;
+      return ok ? 0 : 1;
+    } else {
+      std::cerr << "[-] Lenh khong hop le: " << argv[1] << "\n";
+      PrintCliUsage();
+      CloseHandle(g_hPort);
+      return 1;
     }
   }
 
+  InitializeCriticalSection(&g_ConsoleLock);
+  g_ConsoleLockInit = TRUE;
+  g_hStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
   HANDLE hThread =
       CreateThread(NULL, 0, NotificationListenerThread, NULL, 0, NULL);
 
   int choice = 0;
   while (g_bRunning) {
-    std::cout
-        << "\n================= MENU DIEU KHIEN DLP USB =================\n";
-    std::cout
-        << "1. Feature 1 ON : CHE DO CHONG GHI USB (Read-Only - 0xC00000A2)\n";
-    std::cout << "2. Feature 1 OFF: Tat bao ve chong ghi DLP\n";
-    std::cout << "3. Dang ky o dia USB thu cong (QueryDosDevice)\n";
-    std::cout << "4. Truy van trang thai Volume trong Kernel "
-                 "(DlpCmdQueryVolumeStatus)\n";
-    std::cout << "5. Feature 2 ON : Chan thuc thi USB (Permissive Mode)\n";
-    std::cout
-        << "6. Feature 2 ON : Chan thuc thi USB (Strict Mode - chan Unknown)\n";
-    std::cout << "7. Feature 2 OFF: Tat chan thuc thi USB\n";
-    std::cout
-        << "8. Truy van trang thai Feature 2 (DlpCmdQueryExecutionPolicy)\n";
-    std::cout << "9. Thoat\n";
-    std::cout << "Lua chon cua ban: ";
+    {
+      ScopedConsoleLock lock;
+      IosFmtGuard fmtGuard(std::cout);
+      std::cout << std::dec
+                << "\n================= MENU DIEU KHIEN DLP USB =================\n";
+      std::cout
+          << "1. Feature 1 ON : CHE DO CHONG GHI USB (Read-Only - 0xC00000A2)\n";
+      std::cout << "2. Feature 1 OFF: Tat bao ve chong ghi DLP\n";
+      std::cout << "3. Dang ky o dia USB thu cong (QueryDosDevice)\n";
+      std::cout << "4. Truy van trang thai Volume trong Kernel "
+                   "(DlpCmdQueryVolumeStatus)\n";
+      std::cout << "5. Feature 2 ON : Chan thuc thi USB (Permissive Mode)\n";
+      std::cout
+          << "6. Feature 2 ON : Chan thuc thi USB (Strict Mode - chan Unknown)\n";
+      std::cout << "7. Feature 2 OFF: Tat chan thuc thi USB\n";
+      std::cout
+          << "8. Truy van trang thai Feature 2 (DlpCmdQueryExecutionPolicy)\n";
+      std::cout << "9. Thoat\n";
+      std::cout << "Lua chon cua ban: ";
+    }
     if (!(std::cin >> choice)) {
+      if (std::cin.eof() || std::cin.bad()) {
+        g_bRunning = FALSE;
+        break;
+      }
       std::cin.clear();
       std::cin.ignore(1000, '\n');
       continue;
@@ -572,12 +768,15 @@ int main(int argc, char *argv[]) {
 
       hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply),
                              &bytesReturned);
+      ScopedConsoleLock lock;
+      IosFmtGuard fmtGuard(std::cout);
       if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) &&
           reply.Status == 0) {
         std::cout << "[+] Da BAT bao ve: CHE DO CHONG GHI USB (Read-Only)!\n";
       } else {
-        std::cout << "[-] Gui chinh sach that bai. Error: 0x" << std::hex << hr
-                  << "\n";
+        std::cout << "[-] Gui chinh sach that bai. HRESULT: 0x" << std::hex
+                  << (unsigned long)hr << " NTSTATUS: 0x"
+                  << (unsigned long)reply.Status << "\n";
       }
     } else if (choice == 2) {
       DLP_COMMAND_MSG cmd = {};
@@ -590,52 +789,80 @@ int main(int argc, char *argv[]) {
 
       hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply, sizeof(reply),
                              &bytesReturned);
+      ScopedConsoleLock lock;
+      IosFmtGuard fmtGuard(std::cout);
       if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) &&
           reply.Status == 0) {
         std::cout << "[+] Da TAT bao ve DLP!\n";
       } else {
-        std::cout << "[-] Gui chinh sach that bai. Error: 0x" << std::hex << hr
-                  << "\n";
+        std::cout << "[-] Gui chinh sach that bai. HRESULT: 0x" << std::hex
+                  << (unsigned long)hr << " NTSTATUS: 0x"
+                  << (unsigned long)reply.Status << "\n";
       }
     } else if (choice == 3) {
       std::string drive;
-      std::cout << "Nhap chu cai o dia USB (vi du E:): ";
-      std::cin >> drive;
-      if (drive.length() >= 1) {
-        WCHAR ntDevName[128] = {0};
-        WCHAR driveLetter[4] = {(WCHAR)toupper(drive[0]), L':', L'\0'};
-        if (QueryDosDeviceW(driveLetter, ntDevName, 128) > 0) {
-          DLP_COMMAND_MSG cmd = {};
-          cmd.Command = DlpCmdRegisterUsbVolume;
-          // Kiểm tra chiều dài trước khi gửi tên volume xuống Kernel.
-          if (wcslen(ntDevName) >= _countof(cmd.VolumeDeviceName) ||
-              wcscpy_s(cmd.VolumeDeviceName, _countof(cmd.VolumeDeviceName),
-                       ntDevName) != 0) {
-            std::cout << "[-] Ten volume qua dai hoac khong hop le.\n";
-            continue;
-          }
-
-          DLP_COMMAND_REPLY reply = {0};
-          DWORD bytesReturned = 0;
-
-          hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply,
-                                 sizeof(reply), &bytesReturned);
-          if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) &&
-              reply.Status == 0) {
-            std::wcout << L"[+] Da dang ky thanh cong volume: " << ntDevName
-                       << L"\n";
-          } else {
-            std::cout << "[-] Dang ky that bai. Error: 0x" << std::hex << hr
-                      << "\n";
-          }
-        } else {
-          std::cout << "[-] Khong tim thay thiet bi cho o dia da nhap.\n";
+      {
+        ScopedConsoleLock lock;
+        std::cout << "Nhap chu cai o dia USB (vi du E:): ";
+      }
+      if (!(std::cin >> drive)) {
+        if (std::cin.eof() || std::cin.bad()) {
+          g_bRunning = FALSE;
+          break;
         }
+        std::cin.clear();
+        std::cin.ignore(1000, '\n');
+        continue;
+      }
+      WCHAR ntDevName[128] = {0};
+      WCHAR driveLetter[4] = {0};
+      if (TryResolveDriveVolume(drive, driveLetter, ntDevName)) {
+        DLP_COMMAND_MSG cmd = {};
+        cmd.Command = DlpCmdRegisterUsbVolume;
+        // Kiểm tra chiều dài trước khi gửi tên volume xuống Kernel.
+        if (wcslen(ntDevName) >= _countof(cmd.VolumeDeviceName) ||
+            wcscpy_s(cmd.VolumeDeviceName, _countof(cmd.VolumeDeviceName),
+                     ntDevName) != 0) {
+          ScopedConsoleLock lock;
+          std::cout << "[-] Ten volume qua dai hoac khong hop le.\n";
+          continue;
+        }
+
+        DLP_COMMAND_REPLY reply = {0};
+        DWORD bytesReturned = 0;
+
+        hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply,
+                               sizeof(reply), &bytesReturned);
+        ScopedConsoleLock lock;
+        IosFmtGuard fmtGuard(std::cout);
+        if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) &&
+            reply.Status == 0) {
+          std::wcout << L"[+] Da dang ky thanh cong volume: " << ntDevName
+                     << L"\n";
+        } else {
+          std::cout << "[-] Dang ky that bai. HRESULT: 0x" << std::hex
+                    << (unsigned long)hr << " NTSTATUS: 0x"
+                    << (unsigned long)reply.Status << "\n";
+        }
+      } else {
+        ScopedConsoleLock lock;
+        std::cout << "[-] Khong tim thay thiet bi hop le cho o dia da nhap.\n";
       }
     } else if (choice == 4) {
       std::string drive;
-      std::cout << "Nhap chu cai o dia can kiem tra trang thai (vi du E:): ";
-      std::cin >> drive;
+      {
+        ScopedConsoleLock lock;
+        std::cout << "Nhap chu cai o dia can kiem tra trang thai (vi du E:): ";
+      }
+      if (!(std::cin >> drive)) {
+        if (std::cin.eof() || std::cin.bad()) {
+          g_bRunning = FALSE;
+          break;
+        }
+        std::cin.clear();
+        std::cin.ignore(1000, '\n');
+        continue;
+      }
       PrintVolumeStatus(drive);
     } else if (choice == 5) {
       SetExecutionPolicy(TRUE, FALSE);
@@ -648,16 +875,33 @@ int main(int argc, char *argv[]) {
     } else if (choice == 9) {
       g_bRunning = FALSE;
       break;
+    } else {
+      ScopedConsoleLock lock;
+      std::cout << "[-] Lua chon khong hop le (1-9).\n";
     }
   }
 
-  if (g_hPort != INVALID_HANDLE_VALUE) {
-    CloseHandle(g_hPort);
-  }
+  g_bRunning = FALSE;
+  if (g_hStopEvent != NULL)
+    SetEvent(g_hStopEvent);
+  if (g_hPort != INVALID_HANDLE_VALUE)
+    CancelIoEx(g_hPort, NULL);
 
   if (hThread != NULL) {
-    WaitForSingleObject(hThread, 1000);
+    WaitForSingleObject(hThread, INFINITE);
     CloseHandle(hThread);
+  }
+  if (g_hStopEvent != NULL) {
+    CloseHandle(g_hStopEvent);
+    g_hStopEvent = NULL;
+  }
+  if (g_hPort != INVALID_HANDLE_VALUE) {
+    CloseHandle(g_hPort);
+    g_hPort = INVALID_HANDLE_VALUE;
+  }
+  if (g_ConsoleLockInit) {
+    DeleteCriticalSection(&g_ConsoleLock);
+    g_ConsoleLockInit = FALSE;
   }
 
   std::cout << "[CLI] Ket thuc chuong trinh.\n";

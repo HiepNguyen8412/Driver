@@ -64,7 +64,7 @@ const Color SidebarMuted(255, 178, 190, 207);
 #define IDC_VIEWER_STATUS 4104
 #define IDC_VIEWER_USB 4105
 #define MAX_VIEWER_ENTRIES 2048
-#define MAX_USB_DEVICES 8
+#define MAX_USB_DEVICES 26
 #define MAX_HISTORY_EVENTS 64
 #define IDT_DLP_F5_POLL 5205
 
@@ -106,7 +106,7 @@ struct BlockEvent {
   WCHAR FileName[128];
   WCHAR FullPath[260];
   ULONG ProcessId;
-  WCHAR ProcessName[64];
+  WCHAR ProcessName[128];
   WCHAR ActionStr[64];
   WCHAR ResultStr[64];
   BOOL IsViolation;
@@ -119,15 +119,13 @@ struct AppState {
   HWND hWnd;
   HANDLE hPort;
   HANDLE hThread;
-  BOOL bRunning;
-  BOOL bConnected;
+  volatile BOOL bRunning;
+  volatile BOOL bConnected;
 
   // Chế độ bảo vệ tổng thể (Feature 1 - Độc lập với Feature 2)
   BOOL MasterDlpEnabled;
   BOOL F1PolicyKnown; // Chi hien Bat/Tat khi da doc/gioi hanh tu Kernel.
   BOOL BlockFileOpen; // Luôn FALSE (Read-Only)
-  RECT ModeLockdownRect;
-  RECT ModeReadOnlyRect;
 
   // Feature 2: Unified Execution Protection (Độc lập với Feature 1)
   BOOL ExecBlockEnabled;
@@ -136,7 +134,7 @@ struct AppState {
   BOOL ScriptGuardActive; // V3.3: Script Host Guard active
   LONG
       ExecDeniedProcessCount; // Số lần Kernel từ chối tạo tiến trình PE từ USB.
-  LONG ExecDeniedScriptCount; // V3.3: Số lần Kernel chặn script (.bat, .ps1,
+  LONG ExecDeniedScriptCount; // V3.3: Số lượt chặn script (.bat, .ps1,
                               // .vbs...) từ USB.
   RECT ExecToggleRect;
 
@@ -149,12 +147,12 @@ struct AppState {
   LONG F5DeniedDecisions;
   int F5ScanPollsRemaining;
   UCHAR F5ProbeAttempts[26]; // A-Z: bounded retries after a delayed mount
-  DWORD F5ProbeLastTick[26];
+  ULONGLONG F5ProbeLastTick[26];
   BOOL F5DiscoveryTimedOut;
   RECT F5ToggleRect;
   RECT F5ManageNavRect; // Nut mo trang quan ly whitelist tu Tong quan.
   WCHAR F5ActionNote[192]; // Thong bao thao tac F5, khong hien chi tiet PnP.
-  int F5ListPage;       // Moi trang toi da 4 USB, ho tro 8 USB dang cam.
+  int F5ListPage;       // Moi trang toi da 4 USB, ho tro tat ca USB dang cam.
   RECT F5PagePrevRect;
   RECT F5PageNextRect;
 
@@ -186,7 +184,7 @@ struct AppState {
   RECT BtnReconnect;
   RECT BtnRefresh;
 
-  // Vùng bấm Tab 2 (Nhật ký)
+  // Vùng bấm Tab 3 (Nhật ký)
   RECT BtnOpenLogFile;
   RECT BtnClearLogs;
 };
@@ -195,6 +193,9 @@ static AppState g_App = {0};
 static ULONG_PTR g_GdiplusToken = 0;
 static UINT g_wmTaskbarCreated = 0;
 static CRITICAL_SECTION g_PortLock;
+static BOOL g_PortLockInit = FALSE;
+static HANDLE g_hStopEvent = NULL;
+static HANDLE g_hReconnectEvent = NULL;
 
 struct ViewerEntry {
   WCHAR Name[MAX_PATH];
@@ -220,6 +221,7 @@ static const WCHAR USB_VIEWER_CLASS[] = L"DlpUsbReadOnlyViewerClass";
 static BOOL g_ClientViewerMode = FALSE;
 
 #define WM_DLP_NOTIFY_EVENT (WM_USER + 102)
+#define WM_DLP_CONNECTION_CHANGED (WM_USER + 103)
 
 // Khai báo hàm
 void ConvertNtPathToDosPath(const WCHAR *ntPath, WCHAR *dosPath, size_t maxLen);
@@ -369,9 +371,9 @@ static void PopulateViewerDirectory(void) {
   EnableWindow(g_Viewer.hUp, _wcsicmp(g_Viewer.Current, g_Viewer.Root) != 0);
 }
 
-static void SyncViewerUsbChoices(void) {
+static BOOL SyncViewerUsbChoices(void) {
   if (g_Viewer.hUsb == NULL)
-    return;
+    return FALSE;
   WCHAR previousDrive = g_Viewer.Root[0];
   RefreshUsbDevices();
   SendMessageW(g_Viewer.hUsb, CB_RESETCONTENT, 0, 0);
@@ -391,10 +393,11 @@ static void SyncViewerUsbChoices(void) {
   if (g_App.UsbCount == 0) {
     SendMessageW(g_Viewer.hUsb, CB_ADDSTRING, 0, (LPARAM)L"Chưa có USB");
     SendMessageW(g_Viewer.hUsb, CB_SETCURSEL, 0, 0);
+    BOOL hadRoot = (g_Viewer.Root[0] != L'\0');
     g_Viewer.Root[0] = g_Viewer.Current[0] = L'\0';
     PopulateViewerDirectory();
     SetViewerStatus(L"Cắm USB để bắt đầu xem file.");
-    return;
+    return hadRoot;
   }
   if (selected == CB_ERR)
     selected = 0;
@@ -408,7 +411,9 @@ static void SyncViewerUsbChoices(void) {
     StringCchCopyW(g_Viewer.Current, ARRAYSIZE(g_Viewer.Current),
                    g_Viewer.Root);
     PopulateViewerDirectory();
+    return TRUE;
   }
+  return FALSE;
 }
 
 static void ShowViewerFile(UINT index) {
@@ -604,10 +609,12 @@ LRESULT CALLBACK UsbViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam,
     SendMessageW(g_Viewer.hUp, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageW(g_Viewer.hList, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageW(g_Viewer.hText, WM_SETFONT, (WPARAM)font, TRUE);
+    SendMessageW(g_Viewer.hText, EM_SETLIMITTEXT, 0, 0);
     SendMessageW(g_Viewer.hStatus, WM_SETFONT, (WPARAM)font, TRUE);
     SetWindowSubclass(g_Viewer.hText, ViewerTextSubclassProc, 1, 0);
-    SyncViewerUsbChoices();
-    PopulateViewerDirectory();
+    if (!SyncViewerUsbChoices() && g_Viewer.Current[0] != L'\0') {
+      PopulateViewerDirectory();
+    }
     return 0;
   }
   case WM_SIZE: {
@@ -625,8 +632,12 @@ LRESULT CALLBACK UsbViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam,
     return 0;
   }
   case WM_DEVICECHANGE:
-    SyncViewerUsbChoices();
-    PopulateViewerDirectory();
+    if (!SyncViewerUsbChoices() && g_Viewer.Current[0] != L'\0' &&
+        GetFileAttributesW(g_Viewer.Current) == INVALID_FILE_ATTRIBUTES) {
+      StringCchCopyW(g_Viewer.Current, ARRAYSIZE(g_Viewer.Current),
+                     g_Viewer.Root);
+      PopulateViewerDirectory();
+    }
     return TRUE;
   case WM_COMMAND:
     if (LOWORD(wParam) == IDC_VIEWER_USB && HIWORD(wParam) == CBN_SELCHANGE) {
@@ -697,27 +708,6 @@ LRESULT CALLBACK UsbViewerWndProc(HWND hWnd, UINT msg, WPARAM wParam,
   return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
-static void OpenUsbReadOnlyBrowser(HWND owner, const WCHAR *root) {
-  if (g_Viewer.hWnd != NULL && IsWindow(g_Viewer.hWnd)) {
-    ShowWindow(g_Viewer.hWnd, SW_RESTORE);
-    SetForegroundWindow(g_Viewer.hWnd);
-    return;
-  }
-  StringCchCopyW(g_Viewer.Root, ARRAYSIZE(g_Viewer.Root), root);
-  StringCchCopyW(g_Viewer.Current, ARRAYSIZE(g_Viewer.Current), root);
-  HWND viewer = CreateWindowExW(
-      WS_EX_TOOLWINDOW, USB_VIEWER_CLASS, L"DLP · Trình xem USB chỉ đọc",
-      WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 920, 680, owner, NULL,
-      (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE), NULL);
-  if (viewer == NULL) {
-    MessageBoxW(owner, L"Không mở được trình xem an toàn.", L"DLP",
-                MB_ICONERROR);
-    return;
-  }
-  ShowWindow(viewer, SW_SHOW);
-  UpdateWindow(viewer);
-}
-
 //
 // Quản lý Khay hệ thống (System Tray Icon)
 //
@@ -755,6 +745,31 @@ void ShowTrayBalloon(HWND hWnd, const WCHAR *title, const WCHAR *msg) {
   Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+static BOOL IsPortDisconnectHResult(HRESULT hr) {
+  return hr == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) ||
+         hr == HRESULT_FROM_WIN32(ERROR_PIPE_NOT_CONNECTED) ||
+         hr == HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE) ||
+         hr == HRESULT_FROM_WIN32(ERROR_NO_DATA) ||
+         hr == HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED) ||
+         hr == (HRESULT)0xD0000037L ||
+         hr == (HRESULT)0xC0000037L ||
+         hr == (HRESULT)0xD0000008L ||
+         hr == (HRESULT)0xC0000008L;
+}
+
+static void MarkPortDisconnectedLocked(HANDLE expectedPort) {
+  if (g_App.hPort == expectedPort && g_App.hPort != INVALID_HANDLE_VALUE) {
+    g_App.bConnected = FALSE;
+    CancelIoEx(g_App.hPort, NULL);
+    if (g_App.hThread == NULL) {
+      CloseHandle(g_App.hPort);
+      g_App.hPort = INVALID_HANDLE_VALUE;
+    }
+  } else {
+    g_App.bConnected = FALSE;
+  }
+}
+
 //
 // Gửi chính sách DLP xuống Driver qua FilterSendMessage
 //
@@ -765,26 +780,32 @@ BOOL SendDlpPolicyToDriver(BOOL bEnable, BOOL bBlockFileOpen) {
     LeaveCriticalSection(&g_PortLock);
     return FALSE;
   }
+  HANDLE hPort = g_App.hPort;
 
   DLP_COMMAND_MSG cmd = {};
   cmd.Command = DlpCmdSetPolicy;
-  cmd.EnableDlpBlocking = bEnable;
+  cmd.EnableDlpBlocking = bEnable ? (BOOLEAN)TRUE : (BOOLEAN)FALSE;
   cmd.BlockFileOpen = FALSE; // Total Lockdown da duoc loai bo; luon giu FALSE
                              // (Che do Chong ghi / Read-Only)
 
   DLP_COMMAND_REPLY reply = {0};
   DWORD bytesReturned = 0;
 
-  HRESULT hr = FilterSendMessage(g_App.hPort, &cmd, sizeof(cmd), &reply,
+  HRESULT hr = FilterSendMessage(hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &bytesReturned);
+  if (FAILED(hr) && IsPortDisconnectHResult(hr)) {
+    MarkPortDisconnectedLocked(hPort);
+  }
   LeaveCriticalSection(&g_PortLock);
 
   const BOOL accepted =
       SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0;
-  if (accepted)
+  if (accepted) {
     g_App.F1PolicyKnown = TRUE;
-  else
+    g_App.MasterDlpEnabled = bEnable ? TRUE : FALSE;
+  } else {
     g_App.F1PolicyKnown = FALSE;
+  }
   return accepted;
 }
 
@@ -797,13 +818,17 @@ BOOL QueryDlpPolicyFromDriver() {
     LeaveCriticalSection(&g_PortLock);
     return FALSE;
   }
+  HANDLE hPort = g_App.hPort;
 
   DLP_COMMAND_MSG cmd = {};
   cmd.Command = DlpCmdQueryGlobalPolicy;
   DLP_COMMAND_REPLY reply = {};
   DWORD bytesReturned = 0;
-  HRESULT hr = FilterSendMessage(g_App.hPort, &cmd, sizeof(cmd), &reply,
+  HRESULT hr = FilterSendMessage(hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &bytesReturned);
+  if (FAILED(hr) && IsPortDisconnectHResult(hr)) {
+    MarkPortDisconnectedLocked(hPort);
+  }
   LeaveCriticalSection(&g_PortLock);
 
   if (FAILED(hr) || bytesReturned < sizeof(reply) || reply.Status != 0) {
@@ -821,26 +846,32 @@ BOOL SendExecutionPolicyToDriver(BOOL bEnable, BOOL bStrictMode) {
     LeaveCriticalSection(&g_PortLock);
     return FALSE;
   }
+  HANDLE hPort = g_App.hPort;
 
   DLP_COMMAND_MSG cmd = {};
   cmd.Command = DlpCmdSetExecutionPolicy;
-  cmd.EnableDlpBlocking = bEnable ? TRUE : FALSE;
-  cmd.BlockFileOpen = bStrictMode ? TRUE : FALSE;
+  cmd.EnableDlpBlocking = bEnable ? (BOOLEAN)TRUE : (BOOLEAN)FALSE;
+  cmd.BlockFileOpen = bStrictMode ? (BOOLEAN)TRUE : (BOOLEAN)FALSE;
 
   DLP_EXECUTION_POLICY_REPLY reply = {0};
   DWORD bytesReturned = 0;
 
-  HRESULT hr = FilterSendMessage(g_App.hPort, &cmd, sizeof(cmd), &reply,
+  HRESULT hr = FilterSendMessage(hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &bytesReturned);
+  if (FAILED(hr) && IsPortDisconnectHResult(hr)) {
+    MarkPortDisconnectedLocked(hPort);
+  }
   LeaveCriticalSection(&g_PortLock);
 
-  if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+  if (SUCCEEDED(hr) && bytesReturned >= DLP_EXECUTION_POLICY_REPLY_V1_SIZE &&
+      reply.Status == 0) {
+    const BOOL hasV2 = (bytesReturned >= DLP_EXECUTION_POLICY_REPLY_V2_SIZE);
     g_App.F2PolicyKnown = TRUE;
     g_App.ExecBlockEnabled = reply.Enabled ? TRUE : FALSE;
     g_App.ExecStrictMode = (reply.Reserved[0] != 0) ? TRUE : FALSE;
-    g_App.ScriptGuardActive = (reply.Reserved[2] != 0) ? TRUE : FALSE;
+    g_App.ScriptGuardActive = (hasV2 && reply.Reserved[2] != 0) ? TRUE : FALSE;
     g_App.ExecDeniedProcessCount = reply.DeniedProcessCount;
-    g_App.ExecDeniedScriptCount = reply.DeniedScriptCount;
+    g_App.ExecDeniedScriptCount = hasV2 ? reply.DeniedScriptCount : 0;
     return TRUE;
   }
   g_App.F2PolicyKnown = FALSE;
@@ -854,6 +885,7 @@ BOOL QueryExecutionPolicyFromDriver() {
     LeaveCriticalSection(&g_PortLock);
     return FALSE;
   }
+  HANDLE hPort = g_App.hPort;
 
   DLP_COMMAND_MSG cmd = {};
   cmd.Command = DlpCmdQueryExecutionPolicy;
@@ -861,17 +893,22 @@ BOOL QueryExecutionPolicyFromDriver() {
   DLP_EXECUTION_POLICY_REPLY reply = {0};
   DWORD bytesReturned = 0;
 
-  HRESULT hr = FilterSendMessage(g_App.hPort, &cmd, sizeof(cmd), &reply,
+  HRESULT hr = FilterSendMessage(hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &bytesReturned);
+  if (FAILED(hr) && IsPortDisconnectHResult(hr)) {
+    MarkPortDisconnectedLocked(hPort);
+  }
   LeaveCriticalSection(&g_PortLock);
 
-  if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+  if (SUCCEEDED(hr) && bytesReturned >= DLP_EXECUTION_POLICY_REPLY_V1_SIZE &&
+      reply.Status == 0) {
+    const BOOL hasV2 = (bytesReturned >= DLP_EXECUTION_POLICY_REPLY_V2_SIZE);
     g_App.F2PolicyKnown = TRUE;
     g_App.ExecBlockEnabled = reply.Enabled ? TRUE : FALSE;
     g_App.ExecStrictMode = (reply.Reserved[0] != 0) ? TRUE : FALSE;
-    g_App.ScriptGuardActive = (reply.Reserved[2] != 0) ? TRUE : FALSE;
+    g_App.ScriptGuardActive = (hasV2 && reply.Reserved[2] != 0) ? TRUE : FALSE;
     g_App.ExecDeniedProcessCount = reply.DeniedProcessCount;
-    g_App.ExecDeniedScriptCount = reply.DeniedScriptCount;
+    g_App.ExecDeniedScriptCount = hasV2 ? reply.DeniedScriptCount : 0;
     return TRUE;
   }
   return FALSE;
@@ -888,9 +925,13 @@ static BOOL SendF5Request(DLP_F5_COMMAND *command, DLP_F5_REPLY *reply) {
     LeaveCriticalSection(&g_PortLock);
     return FALSE;
   }
+  HANDLE hPort = g_App.hPort;
   DWORD returned = 0;
-  HRESULT hr = FilterSendMessage(g_App.hPort, command, sizeof(*command), reply,
+  HRESULT hr = FilterSendMessage(hPort, command, sizeof(*command), reply,
                                  sizeof(*reply), &returned);
+  if (FAILED(hr) && IsPortDisconnectHResult(hr)) {
+    MarkPortDisconnectedLocked(hPort);
+  }
   LeaveCriticalSection(&g_PortLock);
   return SUCCEEDED(hr) && returned == sizeof(*reply) &&
          reply->Version == DLP_F5_PROTOCOL_VERSION && reply->Status == 0;
@@ -952,17 +993,14 @@ BOOL SendF5ApprovalToDriver(const WCHAR *identity, BOOL approve) {
   return TRUE;
 }
 
-static void InspectF5UsbDevice(UsbDeviceInfo &dev) {
-  dev.F5Approved = FALSE;
-  dev.F5IdentityState = 0;
-  dev.F5Identity[0] = L'\0';
-  if (!g_App.F5Supported)
-    return;
+static BOOL InspectF5UsbDevice(UsbDeviceInfo &dev) {
+  if (!g_App.bConnected || !g_App.F5Supported)
+    return FALSE;
 
   WCHAR drive[3] = {dev.DriveLetter, L':', 0};
   WCHAR deviceName[128] = {};
   if (QueryDosDeviceW(drive, deviceName, ARRAYSIZE(deviceName)) == 0)
-    return;
+    return FALSE;
 
   DLP_F5_COMMAND command = {};
   DLP_F5_REPLY reply = {};
@@ -970,14 +1008,76 @@ static void InspectF5UsbDevice(UsbDeviceInfo &dev) {
   if (FAILED(StringCchCopyW(command.VolumeDeviceName,
                              ARRAYSIZE(command.VolumeDeviceName), deviceName)) ||
       !SendF5Request(&command, &reply))
-    return;
+    return FALSE;
 
   UpdateF5State(reply);
   dev.F5IdentityState = reply.IdentityState;
   dev.F5Approved = reply.Approved ? TRUE : FALSE;
   if (reply.IdentityState == 2) {
     StringCchCopyW(dev.F5Identity, ARRAYSIZE(dev.F5Identity), reply.Identity);
+  } else {
+    dev.F5Identity[0] = L'\0';
   }
+  return TRUE;
+}
+
+static BOOL QueryVolumeIsUsbFromKernel(WCHAR driveLetter) {
+  if (!g_App.bConnected)
+    return FALSE;
+
+  WCHAR drive[3] = {driveLetter, L':', 0};
+  WCHAR deviceName[128] = {};
+  if (QueryDosDeviceW(drive, deviceName, ARRAYSIZE(deviceName)) == 0)
+    return FALSE;
+
+  if (wcsncmp(deviceName, L"\\Device\\", 8) != 0)
+    return FALSE;
+
+  EnterCriticalSection(&g_PortLock);
+  if (g_App.hPort == INVALID_HANDLE_VALUE || !g_App.bConnected) {
+    LeaveCriticalSection(&g_PortLock);
+    return FALSE;
+  }
+  HANDLE hPort = g_App.hPort;
+  DLP_COMMAND_MSG cmd = {};
+  cmd.Command = DlpCmdQueryVolumeStatus;
+  if (FAILED(StringCchCopyW(cmd.VolumeDeviceName,
+                            ARRAYSIZE(cmd.VolumeDeviceName), deviceName))) {
+    LeaveCriticalSection(&g_PortLock);
+    return FALSE;
+  }
+  DLP_COMMAND_REPLY reply = {};
+  DWORD bytesReturned = 0;
+  HRESULT hr = FilterSendMessage(hPort, &cmd, sizeof(cmd), &reply,
+                                 sizeof(reply), &bytesReturned);
+  if (FAILED(hr) && IsPortDisconnectHResult(hr)) {
+    MarkPortDisconnectedLocked(hPort);
+  }
+  LeaveCriticalSection(&g_PortLock);
+
+  if (SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0) {
+    if (reply.VolumeStatus.BusType == BusTypeUsb ||
+        reply.VolumeStatus.KernelVolumeType == 2) {
+      return TRUE;
+    }
+    if (reply.VolumeStatus.BusType != BusTypeUnknown) {
+      return FALSE;
+    }
+  }
+
+  if (g_App.F5Supported) {
+    DLP_F5_COMMAND f5Cmd = {};
+    DLP_F5_REPLY f5Reply = {};
+    f5Cmd.Command = DlpCmdF5InspectVolume;
+    if (SUCCEEDED(StringCchCopyW(f5Cmd.VolumeDeviceName,
+                                 ARRAYSIZE(f5Cmd.VolumeDeviceName),
+                                 deviceName)) &&
+        SendF5Request(&f5Cmd, &f5Reply)) {
+      if (f5Reply.Origin == DlpF5OriginUsb)
+        return TRUE;
+    }
+  }
+  return FALSE;
 }
 
 // Retry only resets an unsuccessful classifier. Kernel re-checks the volume;
@@ -997,7 +1097,7 @@ static BOOL RetryF5UsbIdentity(const UsbDeviceInfo &dev) {
 }
 
 void RefreshF5UsbStates() {
-  if (!g_App.F5Supported)
+  if (!g_App.bConnected || !g_App.F5Supported)
     return;
   for (int i = 0; i < g_App.UsbCount; ++i) {
     InspectF5UsbDevice(g_App.UsbList[i]);
@@ -1035,7 +1135,7 @@ static void QueueF5AutoProbes() {
         dev.F5IdentityState != 0)
       continue;
     int index = (int)(dev.DriveLetter - L'A');
-    DWORD now = GetTickCount();
+    ULONGLONG now = GetTickCount64();
     if (g_App.F5ProbeAttempts[index] >= 3 ||
         (g_App.F5ProbeAttempts[index] != 0 &&
          now - g_App.F5ProbeLastTick[index] < 2500))
@@ -1077,6 +1177,7 @@ BOOL RegisterUsbVolumeToDriver(WCHAR driveLetter) {
     LeaveCriticalSection(&g_PortLock);
     return FALSE;
   }
+  HANDLE hPort = g_App.hPort;
 
   WCHAR driveRoot[4] = {driveLetter, L':', L'\0'};
   WCHAR ntDeviceName[128] = {0};
@@ -1099,56 +1200,76 @@ BOOL RegisterUsbVolumeToDriver(WCHAR driveLetter) {
   DLP_COMMAND_REPLY reply = {0};
   DWORD bytesReturned = 0;
 
-  HRESULT hr = FilterSendMessage(g_App.hPort, &cmd, sizeof(cmd), &reply,
+  HRESULT hr = FilterSendMessage(hPort, &cmd, sizeof(cmd), &reply,
                                  sizeof(reply), &bytesReturned);
+  if (FAILED(hr) && IsPortDisconnectHResult(hr)) {
+    MarkPortDisconnectedLocked(hPort);
+  }
   LeaveCriticalSection(&g_PortLock);
 
   return SUCCEEDED(hr) && bytesReturned >= sizeof(reply) && reply.Status == 0;
 }
 
-//
-// Thử kết nối tới Communication Port của Minifilter Driver
-//
-BOOL TryConnectDriver() {
+static BOOL ConnectPortOnly() {
   EnterCriticalSection(&g_PortLock);
+  if (g_App.bConnected && g_App.hPort != INVALID_HANDLE_VALUE) {
+    LeaveCriticalSection(&g_PortLock);
+    return TRUE;
+  }
   if (g_App.hPort != INVALID_HANDLE_VALUE) {
+    if (g_App.hThread != NULL &&
+        GetCurrentThreadId() != GetThreadId(g_App.hThread)) {
+      LeaveCriticalSection(&g_PortLock);
+      if (g_hReconnectEvent != NULL)
+        SetEvent(g_hReconnectEvent);
+      return FALSE;
+    }
     CloseHandle(g_App.hPort);
     g_App.hPort = INVALID_HANDLE_VALUE;
   }
 
+  HANDLE hNewPort = INVALID_HANDLE_VALUE;
   HRESULT hr = FilterConnectCommunicationPort(DLP_PORT_NAME, 0, NULL, 0, NULL,
-                                              &g_App.hPort);
-
-  g_App.bConnected = SUCCEEDED(hr);
+                                              &hNewPort);
+  if (SUCCEEDED(hr) && hNewPort != INVALID_HANDLE_VALUE) {
+    g_App.hPort = hNewPort;
+    g_App.bConnected = TRUE;
+    LeaveCriticalSection(&g_PortLock);
+    return TRUE;
+  }
+  g_App.bConnected = FALSE;
   LeaveCriticalSection(&g_PortLock);
+  return FALSE;
+}
 
-  if (g_App.bConnected) {
-    // Đồng bộ Feature 1 từ Kernel trước. Mở lại GUI không được tự kích hoạt
-    // policy đã tắt qua CLI.
-    BOOL policyRead = QueryDlpPolicyFromDriver();
-    if (!policyRead) {
-      EnterCriticalSection(&g_PortLock);
-      if (g_App.hPort != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_App.hPort);
-        g_App.hPort = INVALID_HANDLE_VALUE;
-      }
-      g_App.bConnected = FALSE;
-      LeaveCriticalSection(&g_PortLock);
-    } else {
-      // Đồng bộ trạng thái Feature 2 từ kernel
-      QueryExecutionPolicyFromDriver();
-      // F5 không được tự bật khi GUI khởi động. Chỉ đọc state Kernel.
-      QueryF5PolicyFromDriver();
-      RtlZeroMemory(g_App.F5ProbeAttempts, sizeof(g_App.F5ProbeAttempts));
-      RtlZeroMemory(g_App.F5ProbeLastTick, sizeof(g_App.F5ProbeLastTick));
-      // Đăng ký toàn bộ thiết bị USB hiện có xuống Driver
-      for (int i = 0; i < g_App.UsbCount; i++) {
-        RegisterUsbVolumeToDriver(g_App.UsbList[i].DriveLetter);
-      }
-    }
+//
+// Thử kết nối tới Communication Port của Minifilter Driver (UI thread)
+//
+BOOL TryConnectDriver() {
+  if (!ConnectPortOnly())
+    return FALSE;
+
+  // Đồng bộ Feature 1 từ Kernel trước. Mở lại GUI không được tự kích hoạt
+  // policy đã tắt qua CLI.
+  BOOL policyRead = QueryDlpPolicyFromDriver();
+  if (!policyRead) {
+    EnterCriticalSection(&g_PortLock);
+    MarkPortDisconnectedLocked(g_App.hPort);
+    LeaveCriticalSection(&g_PortLock);
+    return FALSE;
   }
 
-  return g_App.bConnected;
+  // Đồng bộ trạng thái Feature 2 từ kernel
+  QueryExecutionPolicyFromDriver();
+  // F5 không được tự bật khi GUI khởi động. Chỉ đọc state Kernel.
+  QueryF5PolicyFromDriver();
+  RtlZeroMemory(g_App.F5ProbeAttempts, sizeof(g_App.F5ProbeAttempts));
+  RtlZeroMemory(g_App.F5ProbeLastTick, sizeof(g_App.F5ProbeLastTick));
+  // Đăng ký toàn bộ thiết bị USB hiện có xuống Driver
+  for (int i = 0; i < g_App.UsbCount; i++) {
+    RegisterUsbVolumeToDriver(g_App.UsbList[i].DriveLetter);
+  }
+  return TRUE;
 }
 
 //
@@ -1160,11 +1281,12 @@ void RefreshUsbDevices() {
     selectedDrive = g_App.UsbList[g_App.SelectedUsbIndex].DriveLetter;
   }
   g_App.UsbCount = 0;
+  RtlZeroMemory(g_App.UsbList, sizeof(g_App.UsbList));
   DWORD driveMask = GetLogicalDrives();
 
   for (char c = 'A'; c <= 'Z'; c++) {
     int bit = c - 'A';
-    if (driveMask & (1 << bit)) {
+    if (driveMask & (1u << bit)) {
       WCHAR root[8] = {(WCHAR)c, L':', L'\\', L'\0'};
       UINT driveType = GetDriveTypeW(root);
 
@@ -1173,9 +1295,9 @@ void RefreshUsbDevices() {
       // Kiểm tra phụ trợ qua StorageProperty nếu là ổ USB dạng Fixed hoặc UASP
       if (!isUsb && driveType == DRIVE_FIXED) {
         WCHAR devPath[16] = {L'\\', L'\\', L'.', L'\\', (WCHAR)c, L':', L'\0'};
-        HANDLE hDev =
-            CreateFileW(devPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                        OPEN_EXISTING, 0, NULL);
+        HANDLE hDev = CreateFileW(
+            devPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, 0, NULL);
         if (hDev != INVALID_HANDLE_VALUE) {
           STORAGE_PROPERTY_QUERY query;
           RtlZeroMemory(&query, sizeof(query));
@@ -1196,11 +1318,16 @@ void RefreshUsbDevices() {
             }
           }
           CloseHandle(hDev);
+        } else if (g_App.bConnected) {
+          // Under F5 Enforce, unapproved volume opens fail with ACCESS_DENIED;
+          // ask Kernel without opening the volume (BusTypeVirtual stays excluded).
+          isUsb = QueryVolumeIsUsbFromKernel((WCHAR)c);
         }
       }
 
       if (isUsb && g_App.UsbCount < MAX_USB_DEVICES) {
         UsbDeviceInfo &dev = g_App.UsbList[g_App.UsbCount];
+        RtlZeroMemory(&dev, sizeof(dev));
         dev.DriveLetter = (WCHAR)c;
         StringCchCopyW(dev.VolumePath, 8, root);
 
@@ -1237,7 +1364,6 @@ void RefreshUsbDevices() {
                            (WCHAR)c);
         }
 
-        int idx = c - 'A';
         dev.IsBlocked = g_App.MasterDlpEnabled;
 
         g_App.UsbCount++;
@@ -1261,6 +1387,10 @@ void RefreshUsbDevices() {
     if (g_App.UsbList[i].DriveLetter == selectedDrive) {
       g_App.SelectedUsbIndex = i;
     }
+  }
+  const int pageCount = (g_App.UsbCount > 0) ? ((g_App.UsbCount + 3) / 4) : 1;
+  if (g_App.F5ListPage < 0 || g_App.F5ListPage >= pageCount) {
+    g_App.F5ListPage = 0;
   }
   // Drop retry history on removal; a replacement can reuse E:/F:.
   for (int bit = 0; bit < 26; ++bit) {
@@ -1300,7 +1430,7 @@ void AddEventToHistory(const WCHAR *procName, ULONG pid, const WCHAR *filePath,
   wcsftime(ev.DateStr, 16, L"%Y-%m-%d", &timeinfo);
   ev.ProcessId = pid;
   ev.IsViolation = isViolation;
-  StringCchCopyW(ev.ProcessName, 64, procName);
+  StringCchCopyW(ev.ProcessName, ARRAYSIZE(ev.ProcessName), procName);
   StringCchCopyW(ev.FullPath, 260, filePath);
   StringCchCopyW(ev.ActionStr, 64, actionStr);
   StringCchCopyW(ev.ResultStr, 64, resultStr);
@@ -1368,7 +1498,7 @@ void ConvertNtPathToDosPath(const WCHAR *ntPath, WCHAR *dosPath,
     WCHAR target[MAX_PATH] = {0};
     if (QueryDosDeviceW(drive, target, ARRAYSIZE(target)) != 0) {
       size_t targetLen = wcslen(target);
-      if (_wcsnicmp(ntPath, target, targetLen) == 0 &&
+      if (targetLen > 0 && _wcsnicmp(ntPath, target, targetLen) == 0 &&
           (ntPath[targetLen] == L'\\' || ntPath[targetLen] == L'\0')) {
         StringCchPrintfW(dosPath, maxLen, L"%s%s", drive, ntPath + targetLen);
         return;
@@ -1397,26 +1527,49 @@ void ProcessDlpNotification(HWND hWnd, const DLP_NOTIFICATION_MSG *notify) {
   WCHAR dateStr[16];
   wcsftime(dateStr, 16, L"%Y-%m-%d", &timeinfo);
 
-  WCHAR procName[64];
-  if (notify->ProcessImageName[0] != L'\0') {
-    StringCchCopyW(procName, 64, notify->ProcessImageName);
+  WCHAR procRaw[ARRAYSIZE(notify->ProcessImageName)];
+  CopyMemory(procRaw, notify->ProcessImageName, sizeof(procRaw));
+  procRaw[ARRAYSIZE(procRaw) - 1] = L'\0';
+
+  WCHAR targetRaw[ARRAYSIZE(notify->TargetFilePath)];
+  CopyMemory(targetRaw, notify->TargetFilePath, sizeof(targetRaw));
+  targetRaw[ARRAYSIZE(targetRaw) - 1] = L'\0';
+
+  WCHAR procName[128];
+  if (procRaw[0] != L'\0') {
+    StringCchCopyW(procName, ARRAYSIZE(procName), procRaw);
   } else {
-    StringCchCopyW(procName, 64, L"Tiến trình");
+    StringCchCopyW(procName, ARRAYSIZE(procName), L"Tiến trình");
   }
 
   WCHAR dosPath[512] = {0};
-  ConvertNtPathToDosPath(notify->TargetFilePath, dosPath, ARRAYSIZE(dosPath));
+  ConvertNtPathToDosPath(targetRaw, dosPath, ARRAYSIZE(dosPath));
 
-  BOOL isExecBlocked = (notify->Type == DlpNotifyExecBlocked);
+  const BOOL isExecBlocked = (notify->Type == DlpNotifyExecBlocked);
+  const BOOL isRollbackFailed = (notify->Type == DlpNotifyRollbackFailed);
+  const BOOL isVolumeLocked = (notify->Type == DlpNotifyVolumeLockedReadOnly);
   // Feature 1 chỉ trả trạng thái chặn sửa đổi; Feature 2 trả trạng thái chặn
   // tạo process.
-  const WCHAR *action = isExecBlocked ? L"Chặn thực thi chương trình từ USB"
-                                      : L"Chặn tạo / ghi / sửa / xóa file";
-  const WCHAR *result = isExecBlocked ? L"EXEC BLOCKED (0xC0000022)"
-                                      : L"WRITE PROTECTED (0xC00000A2)";
-  const WCHAR *status = isExecBlocked
-                            ? L"STATUS_ACCESS_DENIED (0xC0000022)"
-                            : L"STATUS_MEDIA_WRITE_PROTECTED (0xC00000A2)";
+  const WCHAR *action =
+      isExecBlocked
+          ? L"Chặn thực thi chương trình từ USB"
+          : (isRollbackFailed
+                 ? L"Rollback thất bại trên USB"
+                 : (isVolumeLocked ? L"Khóa khẩn cấp Read-Only toàn bộ USB"
+                                   : L"Chặn tạo / ghi / sửa / xóa file"));
+  const WCHAR *result =
+      isExecBlocked
+          ? L"EXEC BLOCKED (0xC0000022)"
+          : (isRollbackFailed ? L"ROLLBACK FAILED"
+                              : (isVolumeLocked ? L"VOLUME LOCKED READ-ONLY"
+                                                : L"WRITE PROTECTED (0xC00000A2)"));
+  const WCHAR *status =
+      isExecBlocked
+          ? L"STATUS_ACCESS_DENIED (0xC0000022)"
+          : (isRollbackFailed ? L"ROLLBACK_FAILED"
+                              : (isVolumeLocked
+                                     ? L"VOLUME_LOCKED_READ_ONLY"
+                                     : L"STATUS_MEDIA_WRITE_PROTECTED (0xC00000A2)"));
 
   // 1. Chỉ ghi sự kiện nhận được ở UserMode (best-effort), không bảo đảm lưu đủ
   // mọi I/O.
@@ -1457,9 +1610,9 @@ void ProcessDlpNotification(HWND hWnd, const DLP_NOTIFICATION_MSG *notify) {
     } else {
       WCHAR balloonMsg[256];
       StringCchPrintfW(balloonMsg, 256,
-                       L"Tiến trình %s (PID: %u) bị chặn ghi/sửa trên USB: "
-                       L"%s.\nĐã lưu vào DlpEvents.log",
-                       procName, notify->ProcessId, action);
+                       L"Tiến trình %s (PID: %u): %s\n"
+                       L"Mục tiêu: %s (đã lưu DlpEvents.log)",
+                       procName, notify->ProcessId, action, dosPath);
       ShowTrayBalloon(hWnd, L"Cảnh báo DLP: USB được bảo vệ", balloonMsg);
     }
   }
@@ -1476,18 +1629,41 @@ DWORD WINAPI ListenerThread(LPVOID lpParam) {
   OVERLAPPED ovlp;
   RtlZeroMemory(&ovlp, sizeof(OVERLAPPED));
   ovlp.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+  if (ovlp.hEvent == NULL)
+    return 1;
 
   while (g_App.bRunning) {
-    if (!g_App.bConnected || g_App.hPort == INVALID_HANDLE_VALUE) {
-      Sleep(1500);
-      if (g_App.bRunning && TryConnectDriver()) {
-        InvalidateRect(g_App.hWnd, NULL, FALSE);
-      }
-      continue;
+    HANDLE hPort = INVALID_HANDLE_VALUE;
+    BOOL connected = FALSE;
+    EnterCriticalSection(&g_PortLock);
+    hPort = g_App.hPort;
+    connected = g_App.bConnected;
+    if (!connected && hPort != INVALID_HANDLE_VALUE) {
+      CloseHandle(g_App.hPort);
+      g_App.hPort = INVALID_HANDLE_VALUE;
+      hPort = INVALID_HANDLE_VALUE;
     }
+    LeaveCriticalSection(&g_PortLock);
 
-    HANDLE hPort = g_App.hPort;
-    if (hPort == INVALID_HANDLE_VALUE) {
+    if (!connected || hPort == INVALID_HANDLE_VALUE) {
+      if (g_hStopEvent != NULL && g_hReconnectEvent != NULL) {
+        HANDLE reconHandles[2] = {g_hStopEvent, g_hReconnectEvent};
+        DWORD w = WaitForMultipleObjects(2, reconHandles, FALSE, 1500);
+        if (w == WAIT_OBJECT_0)
+          break;
+        if (w == WAIT_OBJECT_0 + 1)
+          ResetEvent(g_hReconnectEvent);
+      } else if (g_hStopEvent != NULL) {
+        if (WaitForSingleObject(g_hStopEvent, 1500) == WAIT_OBJECT_0)
+          break;
+      } else {
+        Sleep(1500);
+      }
+
+      if (g_App.bRunning && ConnectPortOnly()) {
+        if (g_App.hWnd != NULL)
+          PostMessageW(g_App.hWnd, WM_DLP_CONNECTION_CHANGED, 1, 0);
+      }
       continue;
     }
 
@@ -1498,16 +1674,37 @@ DWORD WINAPI ListenerThread(LPVOID lpParam) {
                                   sizeof(DLP_MESSAGE_BUFFER), &ovlp);
 
     if (hr == HRESULT_FROM_WIN32(ERROR_IO_PENDING)) {
-      DWORD waitRes = WaitForSingleObject(ovlp.hEvent, 1000);
-      if (waitRes == WAIT_TIMEOUT) {
+      HANDLE waitHandles[2] = {g_hStopEvent, ovlp.hEvent};
+      DWORD waitCount = (g_hStopEvent != NULL) ? 2 : 1;
+      HANDLE *handlesPtr = (g_hStopEvent != NULL) ? waitHandles : &ovlp.hEvent;
+      DWORD waitRes = WaitForMultipleObjects(waitCount, handlesPtr, FALSE, 1000);
+      if (g_hStopEvent != NULL && waitRes == WAIT_OBJECT_0) {
+        CancelIoEx(hPort, &ovlp);
+        DWORD drainedBytes = 0;
+        GetOverlappedResult(hPort, &ovlp, &drainedBytes, TRUE);
+        break;
+      } else if (waitRes == WAIT_TIMEOUT) {
         // Không được dùng lại OVERLAPPED khi I/O cũ chưa hoàn tất.
         // Sau yêu cầu hủy, chờ chính tác vụ này kết thúc rồi mới tái sử dụng bộ
         // nhớ.
         CancelIoEx(hPort, &ovlp);
         DWORD drainedBytes = 0;
         GetOverlappedResult(hPort, &ovlp, &drainedBytes, TRUE);
+
+        BOOL needNotifyDisconnect = FALSE;
+        EnterCriticalSection(&g_PortLock);
+        if (!g_App.bConnected && g_App.hPort == hPort &&
+            g_App.hPort != INVALID_HANDLE_VALUE) {
+          CloseHandle(g_App.hPort);
+          g_App.hPort = INVALID_HANDLE_VALUE;
+          needNotifyDisconnect = TRUE;
+        }
+        LeaveCriticalSection(&g_PortLock);
+        if (needNotifyDisconnect && g_App.hWnd != NULL)
+          PostMessageW(g_App.hWnd, WM_DLP_CONNECTION_CHANGED, 0, 0);
         continue;
-      } else if (waitRes == WAIT_OBJECT_0) {
+      } else if ((g_hStopEvent != NULL && waitRes == WAIT_OBJECT_0 + 1) ||
+                 (g_hStopEvent == NULL && waitRes == WAIT_OBJECT_0)) {
         DWORD bytesTransferred = 0;
         if (GetOverlappedResult(hPort, &ovlp, &bytesTransferred, FALSE)) {
           hr = S_OK;
@@ -1515,7 +1712,10 @@ DWORD WINAPI ListenerThread(LPVOID lpParam) {
           hr = HRESULT_FROM_WIN32(GetLastError());
         }
       } else {
-        continue;
+        CancelIoEx(hPort, &ovlp);
+        DWORD drainedBytes = 0;
+        GetOverlappedResult(hPort, &ovlp, &drainedBytes, TRUE);
+        hr = HRESULT_FROM_WIN32(GetLastError());
       }
     }
 
@@ -1523,22 +1723,23 @@ DWORD WINAPI ListenerThread(LPVOID lpParam) {
       PDLP_NOTIFICATION_MSG notify = &msgBuffer.Notification;
 
       if (notify->Type == DlpNotifyFileBlocked ||
-          notify->Type == DlpNotifyExecBlocked) {
+          notify->Type == DlpNotifyExecBlocked ||
+          notify->Type == DlpNotifyRollbackFailed ||
+          notify->Type == DlpNotifyVolumeLockedReadOnly) {
         // Chuyển sự kiện sang luồng giao diện chính để xử lý an toàn và tuần tự
         PDLP_NOTIFICATION_MSG pMsg =
             (PDLP_NOTIFICATION_MSG)malloc(sizeof(DLP_NOTIFICATION_MSG));
         if (pMsg != NULL) {
           *pMsg = *notify;
-          if (!PostMessageW(g_App.hWnd, WM_DLP_NOTIFY_EVENT, 0, (LPARAM)pMsg)) {
+          if (g_App.hWnd == NULL ||
+              !PostMessageW(g_App.hWnd, WM_DLP_NOTIFY_EVENT, 0, (LPARAM)pMsg)) {
             free(pMsg);
           }
         }
       }
     } else {
-      DWORD winErr = HRESULT_CODE(hr);
-      if (winErr == ERROR_OPERATION_ABORTED) {
-        continue;
-      }
+      if (!g_App.bRunning)
+        break;
 
       EnterCriticalSection(&g_PortLock);
       if (g_App.hPort == hPort && g_App.hPort != INVALID_HANDLE_VALUE) {
@@ -1548,15 +1749,26 @@ DWORD WINAPI ListenerThread(LPVOID lpParam) {
       g_App.bConnected = FALSE;
       LeaveCriticalSection(&g_PortLock);
 
-      InvalidateRect(g_App.hWnd, NULL, FALSE);
-      Sleep(1500);
+      if (g_App.hWnd != NULL)
+        PostMessageW(g_App.hWnd, WM_DLP_CONNECTION_CHANGED, 0, 0);
+      if (g_hStopEvent != NULL) {
+        if (WaitForSingleObject(g_hStopEvent, 1500) == WAIT_OBJECT_0)
+          break;
+      } else {
+        Sleep(1500);
+      }
     }
   }
 
-  if (ovlp.hEvent != NULL) {
-    CloseHandle(ovlp.hEvent);
+  EnterCriticalSection(&g_PortLock);
+  if (g_App.hPort != INVALID_HANDLE_VALUE) {
+    CloseHandle(g_App.hPort);
+    g_App.hPort = INVALID_HANDLE_VALUE;
   }
+  g_App.bConnected = FALSE;
+  LeaveCriticalSection(&g_PortLock);
 
+  CloseHandle(ovlp.hEvent);
   return 0;
 }
 
@@ -1756,852 +1968,939 @@ void OnPaint(HWND hWnd) {
     return;
   }
 
+  SetRectEmpty(&g_App.MasterToggleRect);
+  SetRectEmpty(&g_App.ExecToggleRect);
+  SetRectEmpty(&g_App.F5ToggleRect);
+  SetRectEmpty(&g_App.F5ManageNavRect);
+  SetRectEmpty(&g_App.F5PagePrevRect);
+  SetRectEmpty(&g_App.F5PageNextRect);
+  SetRectEmpty(&g_App.BtnOpenLogFile);
+  SetRectEmpty(&g_App.BtnClearLogs);
+  for (int i = 0; i < MAX_USB_DEVICES; ++i) {
+    SetRectEmpty(&g_App.UsbList[i].CardRect);
+    SetRectEmpty(&g_App.UsbList[i].OpenBtnRect);
+    SetRectEmpty(&g_App.UsbList[i].F5ApprovalBtnRect);
+  }
+
   HDC memDC = CreateCompatibleDC(hdc);
-  HBITMAP memBitmap = CreateCompatibleBitmap(hdc, width, height);
+  HBITMAP memBitmap =
+      (memDC != NULL) ? CreateCompatibleBitmap(hdc, width, height) : NULL;
+  if (memDC == NULL || memBitmap == NULL) {
+    if (memBitmap != NULL)
+      DeleteObject(memBitmap);
+    if (memDC != NULL)
+      DeleteDC(memDC);
+    EndPaint(hWnd, &ps);
+    return;
+  }
   HBITMAP oldBitmap = (HBITMAP)SelectObject(memDC, memBitmap);
 
-  Graphics g(memDC);
-  g.SetSmoothingMode(SmoothingModeAntiAlias);
-  g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+  {
+    Graphics g(memDC);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-  // Main canvas and persistent navigation rail.
-  SolidBrush bgBrush(Palette::Canvas);
-  g.FillRectangle(&bgBrush, 0, 0, width, height);
-  const int sidebarWidth = 214;
-  SolidBrush sidebarBrush(Palette::Sidebar);
-  g.FillRectangle(&sidebarBrush, 0, 0, sidebarWidth, height);
+    // Main canvas and persistent navigation rail.
+    SolidBrush bgBrush(Palette::Canvas);
+    g.FillRectangle(&bgBrush, 0, 0, width, height);
+    const int sidebarWidth = 214;
+    SolidBrush sidebarBrush(Palette::Sidebar);
+    g.FillRectangle(&sidebarBrush, 0, 0, sidebarWidth, height);
 
-  Font titleFont(L"Segoe UI", 20, FontStyleBold, UnitPixel);
-  Font subFont(L"Segoe UI", 12, FontStyleRegular, UnitPixel);
-  Font sectionFont(L"Segoe UI", 14, FontStyleBold, UnitPixel);
-  Font cardTitleFont(L"Segoe UI", 14, FontStyleBold, UnitPixel);
-  Font bodyFont(L"Segoe UI", 12, FontStyleRegular, UnitPixel);
-  Font boldFont(L"Segoe UI", 12, FontStyleBold, UnitPixel);
-  Font badgeFont(L"Segoe UI", 10, FontStyleBold, UnitPixel);
-  Font codeFont(L"Consolas", 10, FontStyleRegular, UnitPixel);
+    Font titleFont(L"Segoe UI", 20, FontStyleBold, UnitPixel);
+    Font subFont(L"Segoe UI", 12, FontStyleRegular, UnitPixel);
+    Font sectionFont(L"Segoe UI", 14, FontStyleBold, UnitPixel);
+    Font cardTitleFont(L"Segoe UI", 14, FontStyleBold, UnitPixel);
+    Font bodyFont(L"Segoe UI", 12, FontStyleRegular, UnitPixel);
+    Font boldFont(L"Segoe UI", 12, FontStyleBold, UnitPixel);
+    Font badgeFont(L"Segoe UI", 10, FontStyleBold, UnitPixel);
+    Font codeFont(L"Consolas", 10, FontStyleRegular, UnitPixel);
 
-  int marginX = sidebarWidth + 28;
-  int contentW = width - marginX - 28;
-  int curY = 100;
-  SolidBrush textWhite(Palette::Text);
-  SolidBrush textMuted(Palette::TextMuted);
+    int marginX = sidebarWidth + 28;
+    int contentW = width - marginX - 28;
+    int curY = 86;
+    const int footY = height - 24;
+    SolidBrush textWhite(Palette::Text);
+    SolidBrush textMuted(Palette::TextMuted);
 
-  // Simple navigation heading; the product logo is intentionally omitted.
-  SolidBrush sidebarText(Palette::SidebarText);
-  SolidBrush sidebarMuted(Palette::SidebarMuted);
-  Pen sideSeparator(Palette::SidebarHover, 1.0f);
-  Font sideHeadingFont(L"Segoe UI", 9, FontStyleBold, UnitPixel);
-  g.DrawString(L"ĐIỀU HƯỚNG", -1, &sideHeadingFont, PointF(22.0f, 20.0f),
-               &sidebarMuted);
-  g.DrawLine(&sideSeparator, 16, 42, sidebarWidth - 16, 42);
+    StringFormat clipEllipsis;
+    clipEllipsis.SetTrimming(StringTrimmingEllipsisCharacter);
+    clipEllipsis.SetFormatFlags(StringFormatFlagsNoWrap);
 
-  const WCHAR *tabNames[4] = {L"Tổng quan & USB", L"USB Whitelist",
-                              L"Phạm vi bảo vệ", L"Nhật ký kiểm toán"};
-  const int navX = 12;
-  const int navW = sidebarWidth - 24;
-  const int navH = 46;
-  const int navGap = 8;
-  const int navTop = 58;
-  for (int i = 0; i < 4; i++) {
-    int ny = navTop + i * (navH + navGap);
-    SetRect(&g_App.TabRects[i], navX, ny, navX + navW, ny + navH);
-    const BOOL active = (g_App.CurrentTab == i);
-    if (active) {
-      SolidBrush activeBrush(Palette::SidebarHover);
-      DrawRoundedRect(g, &activeBrush, NULL, navX, ny, navW, navH, 10);
-      SolidBrush activeLine(Palette::Primary);
-      DrawRoundedRect(g, &activeLine, NULL, navX, ny + 8, 3, navH - 16, 2);
+    // Simple navigation heading; the product logo is intentionally omitted.
+    SolidBrush sidebarText(Palette::SidebarText);
+    SolidBrush sidebarMuted(Palette::SidebarMuted);
+    Pen sideSeparator(Palette::SidebarHover, 1.0f);
+    Font sideHeadingFont(L"Segoe UI", 9, FontStyleBold, UnitPixel);
+    g.DrawString(L"ĐIỀU HƯỚNG", -1, &sideHeadingFont, PointF(22.0f, 20.0f),
+                 &sidebarMuted);
+    g.DrawLine(&sideSeparator, 16, 42, sidebarWidth - 16, 42);
+
+    const WCHAR *tabNames[4] = {L"Tổng quan & USB", L"USB Whitelist",
+                                L"Phạm vi bảo vệ", L"Nhật ký kiểm toán"};
+    const int navX = 12;
+    const int navW = sidebarWidth - 24;
+    const int navH = 46;
+    const int navGap = 8;
+    const int navTop = 58;
+    for (int i = 0; i < 4; i++) {
+      int ny = navTop + i * (navH + navGap);
+      SetRect(&g_App.TabRects[i], navX, ny, navX + navW, ny + navH);
+      const BOOL active = (g_App.CurrentTab == i);
+      if (active) {
+        SolidBrush activeBrush(Palette::SidebarHover);
+        DrawRoundedRect(g, &activeBrush, NULL, navX, ny, navW, navH, 10);
+        SolidBrush activeLine(Palette::Primary);
+        DrawRoundedRect(g, &activeLine, NULL, navX, ny + 8, 3, navH - 16, 2);
+      }
+      SolidBrush markBrush(active ? Palette::Primary : Palette::SidebarHover);
+      DrawRoundedRect(g, &markBrush, NULL, navX + 12, ny + 15, 16, 16, 4);
+      Font navFont(L"Segoe UI", 12, active ? FontStyleBold : FontStyleRegular,
+                   UnitPixel);
+      SolidBrush navBrush(active ? Palette::SidebarText
+                                 : Palette::SidebarMuted);
+      g.DrawString(tabNames[i], -1, &navFont,
+                   PointF((REAL)(navX + 36), (REAL)(ny + 14)), &navBrush);
     }
-    SolidBrush markBrush(active ? Palette::Primary : Palette::SidebarHover);
-    DrawRoundedRect(g, &markBrush, NULL, navX + 12, ny + 10, 26, 24, 6);
-    Font navFont(L"Segoe UI", 12, active ? FontStyleBold : FontStyleRegular,
-                 UnitPixel);
-    SolidBrush navBrush(active ? Palette::SidebarText : Palette::SidebarMuted);
-    g.DrawString(tabNames[i], -1, &navFont,
-                 PointF((REAL)(navX + 18), (REAL)(ny + 14)), &navBrush);
-  }
 
-  // Status sidebar: always show ALL THREE independent feature switches.
-  // Never let F5 hide F1/F2, and never report an OFF state when IPC is lost.
-  int sideStatusY = height - 142;
-  Pen sideStatusBorder(Palette::SidebarHover, 1.0f);
-  DrawRoundedRect(g, &sidebarBrush, &sideStatusBorder, 12, sideStatusY, navW,
-                  120, 10);
-  SolidBrush driverDot(g_App.bConnected ? Palette::Success : Palette::Danger);
-  g.FillEllipse(&driverDot, 26.0f, (REAL)(sideStatusY + 16), 8.0f, 8.0f);
-  Font sideStatusFont(L"Segoe UI", 10, FontStyleBold, UnitPixel);
-  g.DrawString(g_App.bConnected ? L"Driver đã kết nối" : L"Driver mất kết nối",
-               -1, &sideStatusFont, PointF(42.0f, (REAL)(sideStatusY + 12)),
-               &sidebarText);
-  const WCHAR *f1Status = !g_App.bConnected || !g_App.F1PolicyKnown
-                              ? L"F1 Chống ghi: Chưa rõ"
-                              : (g_App.MasterDlpEnabled
-                                     ? L"F1 Chống ghi: BẬT"
-                                     : L"F1 Chống ghi: TẮT");
-  const WCHAR *f2Status = !g_App.bConnected || !g_App.F2PolicyKnown
-                              ? L"F2 Chặn thực thi: Chưa rõ"
-                              : (g_App.ExecBlockEnabled
-                                     ? L"F2 Chặn thực thi: BẬT"
-                                     : L"F2 Chặn thực thi: TẮT");
-  const WCHAR *f5Status = !g_App.bConnected
-                              ? L"F5 Whitelist: Chưa rõ"
-                              : (!g_App.F5Supported
-                                     ? L"F5 Whitelist: Chưa rõ"
-                                     : (g_App.F5Mode == DlpF5Enforce
-                                            ? L"F5 Whitelist: BẬT"
-                                            : (g_App.F5Mode == DlpF5Audit
-                                                   ? L"F5 Whitelist: Audit"
-                                                   : L"F5 Whitelist: TẮT")));
-  Font sidePolicyFont(L"Segoe UI", 11, FontStyleRegular, UnitPixel);
-  g.DrawString(f1Status, -1, &sidePolicyFont,
-               PointF(26.0f, (REAL)(sideStatusY + 43)), &sidebarText);
-  g.DrawString(f2Status, -1, &sidePolicyFont,
-               PointF(26.0f, (REAL)(sideStatusY + 65)), &sidebarText);
-  g.DrawString(f5Status, -1, &sidePolicyFont,
-               PointF(26.0f, (REAL)(sideStatusY + 87)), &sidebarText);
+    // Status sidebar: always show ALL THREE independent feature switches.
+    // Never let F5 hide F1/F2, and never report an OFF state when IPC is lost.
+    int sideStatusY = height - 142;
+    Pen sideStatusBorder(Palette::SidebarHover, 1.0f);
+    DrawRoundedRect(g, &sidebarBrush, &sideStatusBorder, 12, sideStatusY, navW,
+                    120, 10);
+    SolidBrush driverDot(g_App.bConnected ? Palette::Success : Palette::Danger);
+    g.FillEllipse(&driverDot, 26.0f, (REAL)(sideStatusY + 16), 8.0f, 8.0f);
+    Font sideStatusFont(L"Segoe UI", 10, FontStyleBold, UnitPixel);
+    g.DrawString(g_App.bConnected ? L"Driver đã kết nối" : L"Driver mất kết nối",
+                 -1, &sideStatusFont, PointF(42.0f, (REAL)(sideStatusY + 12)),
+                 &sidebarText);
+    const WCHAR *f1Status = !g_App.bConnected || !g_App.F1PolicyKnown
+                                ? L"F1 Chống ghi: Chưa rõ"
+                                : (g_App.MasterDlpEnabled
+                                       ? L"F1 Chống ghi: BẬT"
+                                       : L"F1 Chống ghi: TẮT");
+    const WCHAR *f2Status = !g_App.bConnected || !g_App.F2PolicyKnown
+                                ? L"F2 Chặn thực thi: Chưa rõ"
+                                : (g_App.ExecBlockEnabled
+                                       ? L"F2 Chặn thực thi: BẬT"
+                                       : L"F2 Chặn thực thi: TẮT");
+    const WCHAR *f5Status = !g_App.bConnected
+                                ? L"F5 Whitelist: Chưa rõ"
+                                : (!g_App.F5Supported
+                                       ? L"F5 Whitelist: Chưa rõ"
+                                       : (g_App.F5Mode == DlpF5Enforce
+                                              ? L"F5 Whitelist: BẬT"
+                                              : (g_App.F5Mode == DlpF5Audit
+                                                     ? L"F5 Whitelist: Audit"
+                                                     : L"F5 Whitelist: TẮT")));
+    Font sidePolicyFont(L"Segoe UI", 11, FontStyleRegular, UnitPixel);
+    g.DrawString(f1Status, -1, &sidePolicyFont,
+                 PointF(26.0f, (REAL)(sideStatusY + 43)), &sidebarText);
+    g.DrawString(f2Status, -1, &sidePolicyFont,
+                 PointF(26.0f, (REAL)(sideStatusY + 65)), &sidebarText);
+    g.DrawString(f5Status, -1, &sidePolicyFont,
+                 PointF(26.0f, (REAL)(sideStatusY + 87)), &sidebarText);
 
-  // Page heading and global actions.
-  const WCHAR *pageTitles[4] = {L"Tổng quan & Thiết bị USB",
-                                L"USB Whitelist — Phê duyệt thiết bị",
-                                L"Phạm vi & Chính sách bảo vệ",
-                                L"Nhật ký kiểm toán (Audit Logs)"};
-  const WCHAR *pageSubtitles[4] = {
-      L"Giám sát thiết bị USB và kích hoạt chính sách bảo vệ tập trung",
-      L"Danh sách USB đang cắm, thêm hoặc xóa thiết bị được phép sử dụng",
-      L"Quy định chi tiết các quyền truy cập và hành vi bị chặn trên USB",
-      L"Lịch sử các sự kiện vi phạm được ghi nhận thời gian thực từ Kernel"};
-  g.DrawString(pageTitles[g_App.CurrentTab], -1, &titleFont,
-               PointF((REAL)marginX, 18.0f), &textWhite);
-  g.DrawString(pageSubtitles[g_App.CurrentTab], -1, &subFont,
-               PointF((REAL)marginX, 50.0f), &textMuted);
+    // Page heading and global actions.
+    const WCHAR *pageTitles[4] = {L"Tổng quan & Thiết bị USB",
+                                  L"USB Whitelist — Phê duyệt thiết bị",
+                                  L"Phạm vi & Chính sách bảo vệ",
+                                  L"Nhật ký kiểm toán (Audit Logs)"};
+    const WCHAR *pageSubtitles[4] = {
+        L"Giám sát thiết bị USB và kích hoạt chính sách bảo vệ tập trung",
+        L"Danh sách USB đang cắm, thêm hoặc xóa thiết bị được phép sử dụng",
+        L"Quy định chi tiết các quyền truy cập và hành vi bị chặn trên USB",
+        L"Lịch sử các sự kiện vi phạm được ghi nhận thời gian thực từ Kernel"};
+    g.DrawString(pageTitles[g_App.CurrentTab], -1, &titleFont,
+                 PointF((REAL)marginX, 14.0f), &textWhite);
+    g.DrawString(pageSubtitles[g_App.CurrentTab], -1, &subFont,
+                 PointF((REAL)marginX, 46.0f), &textMuted);
 
-  int headRight = width - 28;
-  const int pillH = 32;
-  const int refreshW = 104;
-  headRight -= refreshW;
-  DrawModernButton(g, headRight, 24, refreshW, pillH, L"Quét lại USB",
-                   Palette::Surface, Palette::Border, Palette::TextSecondary,
-                   &g_App.BtnRefresh);
-  headRight -= 12;
-  const int statusW = 170;
-  headRight -= statusW;
-  if (g_App.bConnected) {
-    DrawModernButton(g, headRight, 24, statusW, pillH, L"Driver đã kết nối",
-                     Palette::SuccessSoft, Palette::Success, Palette::Success,
-                     NULL);
-    SetRect(&g_App.BtnReconnect, 0, 0, 0, 0);
-  } else {
-    DrawModernButton(g, headRight, 24, statusW, pillH, L"Kết nối lại driver",
-                     Palette::DangerSoft, Palette::Danger, Palette::DangerText,
-                     &g_App.BtnReconnect);
-  }
-  Pen headerDivider(Palette::Border, 1.0f);
-  g.DrawLine(&headerDivider, marginX, 82, width - 28, 82);
-
-  //
-  // 4. NỘI DUNG TỪNG TAB
-  //
-  if (g_App.CurrentTab == 0) {
-    // ==========================================
-    // TAB 0: TỔNG QUAN & QUẢN LÝ THIẾT BỊ USB
-    // ==========================================
-
-    // A. One global policy is shared by all USB volumes.
-    int masterH = 74;
-    SolidBrush masterBg(Palette::Surface);
-    Pen masterBorder((g_App.bConnected && g_App.MasterDlpEnabled)
-                         ? Palette::Success
-                         : Palette::Border,
-                     1.5f);
-    DrawRoundedRect(g, &masterBg, &masterBorder, marginX, curY, contentW,
-                    masterH, 10);
-
-    g.DrawString(L"CHÍNH SÁCH BẢO VỆ USB TẦNG KERNEL", -1, &cardTitleFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 12)), &textWhite);
-
-    SolidBrush mSub(Palette::TextMuted);
-    g.DrawString(
-        L"Chế độ hiện tại: CHỐNG GHI USB (READ-ONLY) (Cho phép mở và đọc file; "
-        L"chặn lưu, ghi đè, tạo file tạm và xóa).\n"
-        L"Được bảo vệ trực tiếp bởi Minifilter Driver (Altitude 370050).",
-        -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 32)), &mSub);
-
-    // Nút gạt Master
-    int swX = marginX + contentW - 74;
-    int swY = curY + 22;
-    DrawToggleSwitch(g, swX, swY, g_App.bConnected && g_App.MasterDlpEnabled,
-                     &g_App.MasterToggleRect);
-
-    // Nhãn BẬT/TẮT
-    Font badgeF(L"Segoe UI", 9, FontStyleBold, UnitPixel);
-    StringFormat sfC;
-    sfC.SetAlignment(StringAlignmentCenter);
-    RectF swLabelRect((REAL)(swX - 10), (REAL)(swY + 30), 76.0f, 16.0f);
-    if (!g_App.bConnected) {
-      SolidBrush offB(Palette::Warning);
-      g.DrawString(L"CHƯA KẾT NỐI", -1, &badgeF, swLabelRect, &sfC, &offB);
-    } else if (g_App.MasterDlpEnabled) {
-      SolidBrush onB(Palette::Success);
-      g.DrawString(L"ĐANG BẬT", -1, &badgeF, swLabelRect, &sfC, &onB);
+    int headRight = width - 28;
+    const int pillH = 32;
+    const int refreshW = 104;
+    headRight -= refreshW;
+    DrawModernButton(g, headRight, 20, refreshW, pillH, L"Quét lại USB",
+                     Palette::Surface, Palette::Border, Palette::TextSecondary,
+                     &g_App.BtnRefresh);
+    headRight -= 12;
+    const int statusW = 170;
+    headRight -= statusW;
+    if (g_App.bConnected) {
+      DrawModernButton(g, headRight, 20, statusW, pillH, L"Driver đã kết nối",
+                       Palette::SuccessSoft, Palette::Success, Palette::Success,
+                       NULL);
+      SetRect(&g_App.BtnReconnect, 0, 0, 0, 0);
     } else {
-      SolidBrush offB(Palette::TextMuted);
-      g.DrawString(L"ĐÃ TẮT", -1, &badgeF, swLabelRect, &sfC, &offB);
+      DrawModernButton(g, headRight, 20, statusW, pillH, L"Kết nối lại driver",
+                       Palette::DangerSoft, Palette::Danger,
+                       Palette::DangerText, &g_App.BtnReconnect);
     }
+    Pen headerDivider(Palette::Border, 1.0f);
+    g.DrawLine(&headerDivider, marginX, 74, width - 28, 74);
 
-    curY += masterH + 12;
+    //
+    // 4. NỘI DUNG TỪNG TAB
+    //
+    if (g_App.CurrentTab == 0) {
+      // ==========================================
+      // TAB 0: TỔNG QUAN & QUẢN LÝ THIẾT BỊ USB
+      // ==========================================
+      const BOOL f1Known = g_App.bConnected && g_App.F1PolicyKnown;
+      const BOOL f2Known = g_App.bConnected && g_App.F2PolicyKnown;
+      const BOOL f5Known = g_App.bConnected && g_App.F5Supported;
 
-    // A2. Feature 2: Unified Execution Protection (Công tắc độc lập với
-    // Read-Only)
-    int modeCardH = 92;
-    SolidBrush modeCardBg(Palette::Surface);
-    Pen modeCardBorder((g_App.bConnected && g_App.ExecBlockEnabled)
-                           ? Palette::Success
-                           : Palette::Border,
+      // A. One global policy is shared by all USB volumes.
+      int masterH = 66;
+      SolidBrush masterBg(Palette::Surface);
+      Pen masterBorder((f1Known && g_App.MasterDlpEnabled) ? Palette::Success
+                                                          : Palette::Border,
                        1.5f);
-    DrawRoundedRect(g, &modeCardBg, &modeCardBorder, marginX, curY, contentW,
-                    modeCardH, 10);
+      DrawRoundedRect(g, &masterBg, &masterBorder, marginX, curY, contentW,
+                      masterH, 10);
 
-    SolidBrush modeTitle(Palette::Text);
-    g.DrawString(L"BẢO VỆ CHẶN THỰC THI USB (FEATURE 2 — UNIFIED EXECUTION)",
-                 -1, &cardTitleFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 10)), &modeTitle);
+      g.DrawString(L"CHÍNH SÁCH BẢO VỆ USB TẦNG KERNEL", -1, &cardTitleFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 9)), &textWhite);
 
-    SolidBrush modeDesc(Palette::TextMuted);
-    g.DrawString(
-        L"• PE Guard: Chặn file thực thi nhị phân (.exe, .com, .scr) từ USB.\n"
-        L"• Script Guard: Chặn CMD/PowerShell/WSH chạy script (.bat, .cmd, "
-        L".ps1, .vbs, .js) trên USB.\n"
-        L"• Application Policy: AppLocker (%HOT%) kiểm soát installer (.msi) "
-        L"và runtime packages.",
-        -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 30)),
-        &modeDesc);
+      SolidBrush mSub(Palette::TextMuted);
+      g.DrawString(
+          L"Chế độ hiện tại: CHỐNG GHI USB (READ-ONLY) (Cho phép mở và đọc "
+          L"file; chặn lưu, ghi đè, tạo file tạm và xóa).\n"
+          L"Được bảo vệ trực tiếp bởi Minifilter Driver (Altitude 370050).",
+          -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 28)), &mSub);
 
-    int execSwX = marginX + contentW - 74;
-    int execSwY = curY + 28;
-    DrawToggleSwitch(g, execSwX, execSwY,
-                     g_App.bConnected && g_App.ExecBlockEnabled,
-                     &g_App.ExecToggleRect);
+      // Nút gạt Master
+      int swX = marginX + contentW - 74;
+      int swY = curY + 14;
+      DrawToggleSwitch(g, swX, swY, f1Known && g_App.MasterDlpEnabled,
+                       &g_App.MasterToggleRect);
 
-    RectF execSwLabelRect((REAL)(execSwX - 10), (REAL)(execSwY + 30), 76.0f,
-                          16.0f);
-    if (!g_App.bConnected) {
-      SolidBrush offB(Palette::Warning);
-      g.DrawString(L"CHƯA KẾT NỐI", -1, &badgeF, execSwLabelRect, &sfC, &offB);
-    } else if (g_App.ExecBlockEnabled) {
-      SolidBrush onB(Palette::Success);
-      g.DrawString(L"ĐANG BẬT", -1, &badgeF, execSwLabelRect, &sfC, &onB);
-    } else {
-      SolidBrush offB(Palette::TextMuted);
-      g.DrawString(L"ĐÃ TẮT", -1, &badgeF, execSwLabelRect, &sfC, &offB);
-    }
+      // Nhãn BẬT/TẮT
+      Font badgeF(L"Segoe UI", 9, FontStyleBold, UnitPixel);
+      StringFormat sfC;
+      sfC.SetAlignment(StringAlignmentCenter);
+      RectF swLabelRect((REAL)(swX - 10), (REAL)(swY + 30), 76.0f, 16.0f);
+      if (!g_App.bConnected) {
+        SolidBrush offB(Palette::Warning);
+        g.DrawString(L"CHƯA KẾT NỐI", -1, &badgeF, swLabelRect, &sfC, &offB);
+      } else if (!g_App.F1PolicyKnown) {
+        SolidBrush offB(Palette::Warning);
+        g.DrawString(L"CHƯA RÕ", -1, &badgeF, swLabelRect, &sfC, &offB);
+      } else if (g_App.MasterDlpEnabled) {
+        SolidBrush onB(Palette::Success);
+        g.DrawString(L"ĐANG BẬT", -1, &badgeF, swLabelRect, &sfC, &onB);
+      } else {
+        SolidBrush offB(Palette::TextMuted);
+        g.DrawString(L"ĐÃ TẮT", -1, &badgeF, swLabelRect, &sfC, &offB);
+      }
 
-    // Hiển thị số lần chặn do Kernel báo về (phân tách PE và Script)
-    WCHAR execCounterText[128];
-    StringCchPrintfW(execCounterText, ARRAYSIZE(execCounterText),
-                     L"Chặn PE: %ld | Chặn Script: %ld",
-                     g_App.ExecDeniedProcessCount, g_App.ExecDeniedScriptCount);
-    RectF execCounterRect((REAL)(marginX + contentW - 320), (REAL)(curY + 8),
-                          234.0f, 18.0f);
-    g.DrawString(execCounterText, -1, &subFont, execCounterRect, &sfC,
+      curY += masterH + 8;
+
+      // A2. Feature 2: Unified Execution Protection (Công tắc độc lập với
+      // Read-Only)
+      int modeCardH = 82;
+      SolidBrush modeCardBg(Palette::Surface);
+      Pen modeCardBorder((f2Known && g_App.ExecBlockEnabled)
+                             ? Palette::Success
+                             : Palette::Border,
+                         1.5f);
+      DrawRoundedRect(g, &modeCardBg, &modeCardBorder, marginX, curY, contentW,
+                      modeCardH, 10);
+
+      SolidBrush modeTitle(Palette::Text);
+      RectF f2TitleRect((REAL)(marginX + 18), (REAL)(curY + 8),
+                        (REAL)(contentW - 340), 20.0f);
+      g.DrawString(L"BẢO VỆ CHẶN THỰC THI USB (FEATURE 2)", -1,
+                   &cardTitleFont, f2TitleRect, &clipEllipsis, &modeTitle);
+
+      SolidBrush modeDesc(Palette::TextMuted);
+      g.DrawString(
+          L"• PE Guard: Chặn file thực thi nhị phân (.exe, .com, .scr) từ "
+          L"USB.\n"
+          L"• Script Guard: Chặn CMD/PowerShell/WSH chạy script (.bat, .cmd, "
+          L".ps1, .vbs, .js) trên USB.\n"
+          L"• Application Policy: AppLocker (%HOT%) kiểm soát installer "
+          L"(.msi) và runtime packages.",
+          -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 28)),
+          &modeDesc);
+
+      int execSwX = marginX + contentW - 74;
+      int execSwY = curY + 20;
+      DrawToggleSwitch(g, execSwX, execSwY, f2Known && g_App.ExecBlockEnabled,
+                       &g_App.ExecToggleRect);
+
+      RectF execSwLabelRect((REAL)(execSwX - 10), (REAL)(execSwY + 30), 76.0f,
+                            16.0f);
+      if (!g_App.bConnected) {
+        SolidBrush offB(Palette::Warning);
+        g.DrawString(L"CHƯA KẾT NỐI", -1, &badgeF, execSwLabelRect, &sfC,
+                     &offB);
+      } else if (!g_App.F2PolicyKnown) {
+        SolidBrush offB(Palette::Warning);
+        g.DrawString(L"CHƯA RÕ", -1, &badgeF, execSwLabelRect, &sfC, &offB);
+      } else if (g_App.ExecBlockEnabled) {
+        SolidBrush onB(Palette::Success);
+        g.DrawString(L"ĐANG BẬT", -1, &badgeF, execSwLabelRect, &sfC, &onB);
+      } else {
+        SolidBrush offB(Palette::TextMuted);
+        g.DrawString(L"ĐÃ TẮT", -1, &badgeF, execSwLabelRect, &sfC, &offB);
+      }
+
+      // Hiển thị số lần chặn do Kernel báo về (phân tách PE và Script)
+      WCHAR execCounterText[128];
+      StringCchPrintfW(execCounterText, ARRAYSIZE(execCounterText),
+                       L"Chặn PE: %ld | Chặn Script: %ld",
+                       g_App.ExecDeniedProcessCount,
+                       g_App.ExecDeniedScriptCount);
+      RectF execCounterRect((REAL)(marginX + contentW - 310),
+                            (REAL)(curY + 8), 222.0f, 18.0f);
+      g.DrawString(execCounterText, -1, &subFont, execCounterRect, &sfC,
                  &modeDesc);
 
-    SetRectEmpty(&g_App.ModeLockdownRect);
-    SetRectEmpty(&g_App.ModeReadOnlyRect);
+      curY += modeCardH + 8;
 
-    curY += modeCardH + 16;
-
-    // F5 co cong tac rieng tren Tong quan (dong nhat voi F1/F2).
-    // Danh sach phe duyet USB van duoc quan ly trong tab USB Whitelist.
-    const int f5CardH = 82;
-    SolidBrush f5Bg(Palette::Surface);
-    Pen f5Border((g_App.bConnected && g_App.F5Supported &&
-                  g_App.F5Mode == DlpF5Enforce)
-                     ? Palette::Success
-                     : Palette::Border,
-                 1.5f);
-    DrawRoundedRect(g, &f5Bg, &f5Border, marginX, curY, contentW,
-                    f5CardH, 10);
-    g.DrawString(L"FEATURE 5 — USB WHITELIST", -1, &cardTitleFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 12)), &modeTitle);
-    WCHAR f5Count[176];
-    if (g_App.F5Supported) {
-      StringCchPrintfW(f5Count, ARRAYSIZE(f5Count),
-                       L"%lu USB đã duyệt | F5: %s", g_App.F5ApprovalCount,
-                       g_App.F5Mode == DlpF5Enforce ? L"BẬT"
-                         : (g_App.F5Mode == DlpF5Audit ? L"AUDIT" : L"TẮT"));
-    } else {
-      StringCchCopyW(f5Count, ARRAYSIZE(f5Count),
-                     L"Chưa đọc được trạng thái USB Whitelist từ Kernel");
-    }
-    g.DrawString(f5Count, -1, &subFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 37)), &modeDesc);
-    DrawModernButton(g, marginX + contentW - 308, curY + 26, 177, 30,
-                     L"Quản lý whitelist", Palette::PrimarySoft,
-                     Palette::Primary, Palette::Primary,
-                     &g_App.F5ManageNavRect);
-    const int f5SwX = marginX + contentW - 77;
-    const int f5SwY = curY + 12;
-    DrawToggleSwitch(g, f5SwX, f5SwY,
-                     g_App.bConnected && g_App.F5Supported &&
-                         g_App.F5Mode == DlpF5Enforce,
-                     &g_App.F5ToggleRect);
-    Font f5BadgeFont(L"Segoe UI", 9, FontStyleBold, UnitPixel);
-    SolidBrush f5SwitchText(g_App.F5Supported &&
-                                g_App.F5Mode == DlpF5Enforce
-                                ? Palette::Success : Palette::TextMuted);
-    g.DrawString(!g_App.F5Supported ? L"CHƯA RÕ"
-                   : (g_App.F5Mode == DlpF5Enforce ? L"ĐANG BẬT"
-                      : (g_App.F5Mode == DlpF5Audit ? L"AUDIT" : L"ĐÃ TẮT")),
-                 -1, &f5BadgeFont,
-                 PointF((REAL)(f5SwX - 4), (REAL)(f5SwY + 30)),
-                 &f5SwitchText);
-
-    curY += f5CardH + 16;
-
-    // B. Danh sách thiết bị USB
-    WCHAR secTitle[128];
-    StringCchPrintfW(secTitle, 128, L"Thiết bị USB đang kết nối (%d)",
-                     g_App.UsbCount);
-    SolidBrush secColor(Palette::TextSecondary);
-    g.DrawString(secTitle, -1, &sectionFont, PointF((REAL)marginX, (REAL)curY),
-                 &secColor);
-
-    curY += 24;
-
-    if (g_App.UsbCount == 0) {
-      int emptyH = 88;
-      SolidBrush emptyBg(Palette::SurfaceSubtle);
-      Pen emptyPen(Palette::Border, 1.0f);
-      DrawRoundedRect(g, &emptyBg, &emptyPen, marginX, curY, contentW, emptyH,
-                      8);
-
-      DrawUsbIcon(g, marginX + 20, curY + 22, 44, FALSE);
-
-      SolidBrush eTitle(Palette::TextSecondary);
-      g.DrawString(
-          L"Chưa phát hiện thiết bị lưu trữ USB nào đang cắm vào máy tính", -1,
-          &cardTitleFont, PointF((REAL)(marginX + 76), (REAL)(curY + 20)),
-          &eTitle);
-
-      SolidBrush eSub(Palette::TextMuted);
-      g.DrawString(L"Hãy cắm ổ USB Flash Drive vào máy ảo. Ứng dụng sẽ tự động "
-                   L"nhận diện và bảo vệ ngay lập tức.",
-                   -1, &subFont,
-                   PointF((REAL)(marginX + 76), (REAL)(curY + 44)), &eSub);
-
-      curY += emptyH + 16;
-    } else {
-      int visibleUsbCount = (g_App.UsbCount > 4) ? 4 : g_App.UsbCount;
-      for (int i = 0; i < visibleUsbCount; i++) {
-        UsbDeviceInfo &dev = g_App.UsbList[i];
-        const BOOL isProtected = g_App.bConnected && g_App.MasterDlpEnabled;
-        int cardH = 84;
-
-        SetRect(&dev.CardRect, marginX, curY, marginX + contentW, curY + cardH);
-
-        SolidBrush cBg(Palette::Surface);
-        Pen cPen(isProtected ? Palette::Success : Palette::Border, 1.2f);
-        DrawRoundedRect(g, &cBg, &cPen, marginX, curY, contentW, cardH, 10);
-
-        DrawUsbIcon(g, marginX + 16, curY + 18, 46, isProtected);
-
-        // Tên USB & File System
-        g.DrawString(dev.DisplayName, -1, &cardTitleFont,
-                     PointF((REAL)(marginX + 74), (REAL)(curY + 12)),
-                     &textWhite);
-
-        // Thông tin dung lượng và định dạng
-        WCHAR capBuf[128];
-        if (dev.TotalBytes != 0) {
-          double usedGB = (double)(dev.TotalBytes - dev.FreeBytes) /
-                          (1024.0 * 1024.0 * 1024.0);
-          double totalGB = (double)dev.TotalBytes /
-                           (1024.0 * 1024.0 * 1024.0);
-          StringCchPrintfW(capBuf, ARRAYSIZE(capBuf),
-                           L"Định dạng: %s • Đã dùng %.1f / %.1f GB",
-                           dev.FileSystem, usedGB, totalGB);
-        } else {
-          StringCchPrintfW(capBuf, ARRAYSIZE(capBuf),
-                           L"USB đã kết nối • Không đọc được thông tin dung lượng");
-        }
-
-        SolidBrush capTxt(Palette::TextMuted);
-        g.DrawString(capBuf, -1, &subFont,
-                     PointF((REAL)(marginX + 74), (REAL)(curY + 34)), &capTxt);
-
-        // Thanh tiến trình dung lượng
-        if (dev.TotalBytes != 0) {
-          DrawStorageBar(g, marginX + 74, curY + 54, 210, 6,
-                         dev.TotalBytes, dev.FreeBytes);
-        }
-
-        const WCHAR *usbPolicy =
-            !g_App.bConnected ? L"CHƯA XÁC NHẬN" :
-            (g_App.F5Supported && g_App.F5Mode == DlpF5Enforce)
-                ? (dev.F5Approved ? L"ĐÃ DUYỆT" : L"CHƯA DUYỆT")
-                : (g_App.MasterDlpEnabled ? L"CHỐNG GHI: ON"
-                                          : L"CHỐNG GHI: OFF");
-        const Color policyBg =
-            !g_App.bConnected
-                ? Palette::WarningSoft
-                : ((g_App.F5Supported && g_App.F5Mode == DlpF5Enforce &&
-                    !dev.F5Approved) ? Palette::DangerSoft :
-                   (g_App.MasterDlpEnabled || dev.F5Approved)
-                       ? Palette::SuccessSoft : Palette::SurfaceSubtle);
-        const Color policyFg =
-            !g_App.bConnected ? Palette::Warning
-                : ((g_App.F5Supported && g_App.F5Mode == DlpF5Enforce &&
-                    !dev.F5Approved) ? Palette::Danger :
-                   (g_App.MasterDlpEnabled || dev.F5Approved)
-                       ? Palette::Success : Palette::TextMuted);
-        // Trang Tong quan chi xem thiet bi va mo Explorer.
-        SetRectEmpty(&dev.F5ApprovalBtnRect);
-        DrawModernButton(g, marginX + contentW - 140, curY + 28, 124, 28,
-                         usbPolicy, policyBg, policyBg, policyFg, NULL);
-        DrawModernButton(g, marginX + contentW - 295, curY + 28, 142, 28,
-                         L"Mở USB (Explorer)", Palette::PrimarySoft,
-                         Palette::Primary, Palette::Primary, &dev.OpenBtnRect);
-
-        curY += cardH + 10;
-      }
-      if (g_App.UsbCount > visibleUsbCount) {
-        WCHAR moreUsb[96];
-        StringCchPrintfW(moreUsb, ARRAYSIZE(moreUsb),
-                         L"Còn %d thiết bị USB khác đang kết nối.",
-                         g_App.UsbCount - visibleUsbCount);
-        SolidBrush moreText(Palette::TextMuted);
-        g.DrawString(moreUsb, -1, &subFont, PointF((REAL)marginX, (REAL)curY),
-                     &moreText);
-        curY += 22;
-      }
-    }
-
-    // C. Cảnh báo vi phạm gần nhất
-    int alertH = 80;
-    SolidBrush alBg(g_App.HasBlockedEvent ? Palette::DangerSoft
-                                          : Palette::SurfaceSubtle);
-    Pen alPen(g_App.HasBlockedEvent ? Palette::Danger : Palette::Border, 1.0f);
-    DrawRoundedRect(g, &alBg, &alPen, marginX, curY, contentW, alertH, 8);
-
-    if (g_App.HasBlockedEvent) {
-      SolidBrush rTitle(Palette::Danger);
-      WCHAR alTitle[128];
-      StringCchPrintfW(alTitle, 128, L"Mới nhất · %s · Đã chặn truy cập USB",
-                       g_App.LastEvent.TimeStr);
-      g.DrawString(alTitle, -1, &boldFont,
-                   PointF((REAL)(marginX + 16), (REAL)(curY + 12)), &rTitle);
-
-      WCHAR alDetail[256];
-      StringCchPrintfW(alDetail, 256, L"%s (PID %u) · %s · %s",
-                       g_App.LastEvent.ProcessName, g_App.LastEvent.ProcessId,
-                       g_App.LastEvent.ActionStr, g_App.LastEvent.FileName);
-      SolidBrush rBody(Palette::DangerText);
-      g.DrawString(alDetail, -1, &subFont,
-                   PointF((REAL)(marginX + 16), (REAL)(curY + 34)), &rBody);
-
-      SolidBrush rNote(Palette::TextMuted);
-      g.DrawString(L"→ Đã tự động lưu vào DlpEvents.log. Chuyển sang tab 'Nhật "
-                   L"ký kiểm toán' để xem chi tiết.",
-                   -1, &subFont,
-                   PointF((REAL)(marginX + 16), (REAL)(curY + 54)), &rNote);
-    } else {
-      const WCHAR *currentPolicy =
-          !g_App.bConnected ? L"Chưa xác nhận trạng thái bảo vệ"
-                            : (g_App.MasterDlpEnabled
-                                   ? L"Bảo vệ USB đang bật (Chặn ghi/sửa/xóa)"
-                                   : L"Bảo vệ USB đang tắt");
-      const Color currentColor =
-          !g_App.bConnected
-              ? Palette::Warning
-              : (g_App.MasterDlpEnabled ? Palette::Success : Palette::Warning);
-      SolidBrush sTitle(currentColor);
-      g.DrawString(currentPolicy, -1, &boldFont,
-                   PointF((REAL)(marginX + 16), (REAL)(curY + 16)), &sTitle);
-
-      SolidBrush sSub(Palette::TextMuted);
-      g.DrawString(
-          g_App.bConnected
-              ? L"Chưa có sự kiện bị chặn trong phiên này. Chi tiết sẽ xuất "
-                L"hiện tại đây và trong Nhật ký."
-              : L"Kết nối driver để xác nhận và áp dụng chính sách bảo vệ USB.",
-          -1, &subFont, PointF((REAL)(marginX + 16), (REAL)(curY + 38)), &sSub);
-    }
-
-  } else if (g_App.CurrentTab == 1) {
-    // TAB 1: QUAN LY USB WHITELIST RIENG, KHONG TRON VOI F1/F2.
-    const int f5PolicyH = 133;
-    SolidBrush f5Bg(Palette::Surface);
-    Pen f5Border(g_App.F5Supported && g_App.F5Mode == DlpF5Enforce
-                     ? Palette::Success
-                                               : Palette::Border, 1.5f);
-    DrawRoundedRect(g, &f5Bg, &f5Border, marginX, curY, contentW,
-                    f5PolicyH, 10);
-    g.DrawString(L"BẢO VỆ USB WHITELIST — FEATURE 5", -1, &cardTitleFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 12)), &textWhite);
-    SolidBrush f5Text(Palette::TextMuted);
-    WCHAR f5Summary[144];
-    StringCchPrintfW(f5Summary, ARRAYSIZE(f5Summary),
-                     L"Đã phê duyệt: %lu thiết bị  |  USB đang cắm: %d",
-                     g_App.F5ApprovalCount, g_App.UsbCount);
-    g.DrawString(f5Summary, -1, &subFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 38)), &f5Text);
-    g.DrawString(L"Chọn USB bên dưới để thêm hoặc xóa khỏi danh sách được phép.",
-                 -1, &subFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 63)), &f5Text);
-    g.DrawString(g_App.F5ActionNote[0] != L'\0'
-                     ? g_App.F5ActionNote
-                     : (g_App.F5Supported &&
-                        g_App.F5Mode == DlpF5Enforce &&
-                        g_App.F5ApprovalCount == 0)
-                           ? L"Whitelist trống: các USB chưa được duyệt sẽ "
-                             L"bị chặn truy cập."
-                           : L"Công tắc USB Whitelist nằm ở trang Tổng quan.",
-                 -1, &subFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 89)), &f5Text);
-    Font f5BadgeFont(L"Segoe UI", 9, FontStyleBold, UnitPixel);
-    SolidBrush f5SwitchText(g_App.F5Supported &&
-                                g_App.F5Mode == DlpF5Enforce
-                                ? Palette::Success : Palette::TextMuted);
-    g.DrawString(!g_App.F5Supported ? L"F5: CHƯA RÕ"
-                   : (g_App.F5Mode == DlpF5Enforce ? L"F5: ĐANG BẬT"
-                      : (g_App.F5Mode == DlpF5Audit ? L"F5: AUDIT" : L"F5: ĐÃ TẮT")),
-                 -1, &f5BadgeFont,
-                 PointF((REAL)(marginX + contentW - 120), (REAL)(curY + 17)),
-                 &f5SwitchText);
-    curY += f5PolicyH + 18;
-
-    WCHAR connectedTitle[128];
-    StringCchPrintfW(connectedTitle, ARRAYSIZE(connectedTitle),
-                     L"USB đang kết nối (%d)", g_App.UsbCount);
-    g.DrawString(connectedTitle, -1, &sectionFont,
-                 PointF((REAL)marginX, (REAL)curY), &textWhite);
-    curY += 28;
-
-    if (g_App.UsbCount == 0) {
-      SetRectEmpty(&g_App.F5PagePrevRect);
-      SetRectEmpty(&g_App.F5PageNextRect);
-      SolidBrush emptyBg(Palette::SurfaceSubtle);
-      Pen emptyBorder(Palette::Border, 1.0f);
-      DrawRoundedRect(g, &emptyBg, &emptyBorder, marginX, curY,
-                      contentW, 100, 10);
-      DrawUsbIcon(g, marginX + 18, curY + 26, 46, FALSE);
-      g.DrawString(L"Chưa có USB nào đang cắm", -1, &cardTitleFont,
-                   PointF((REAL)(marginX + 82), (REAL)(curY + 23)),
-                   &textWhite);
-      g.DrawString(L"Cắm USB vào máy, danh sách sẽ tự xuất hiện tại đây.",
-                   -1, &subFont,
-                   PointF((REAL)(marginX + 82), (REAL)(curY + 51)), &f5Text);
-    } else {
-      const int pageCount = (g_App.UsbCount + 3) / 4;
-      if (g_App.F5ListPage < 0 || g_App.F5ListPage >= pageCount)
-        g_App.F5ListPage = 0;
-      const int startIndex = g_App.F5ListPage * 4;
-      const int endIndex = min(startIndex + 4, g_App.UsbCount);
-      for (int i = startIndex; i < endIndex; ++i) {
-        UsbDeviceInfo &dev = g_App.UsbList[i];
-        const int rowH = 82;
-        SolidBrush rowBg(Palette::Surface);
-        Pen rowBorder(dev.F5Approved ? Palette::Success
-                                     : Palette::Border, 1.0f);
-        DrawRoundedRect(g, &rowBg, &rowBorder, marginX, curY,
-                        contentW, rowH, 9);
-        DrawUsbIcon(g, marginX + 16, curY + 18, 45, dev.F5Approved);
-        g.DrawString(dev.DisplayName, -1, &cardTitleFont,
-                     PointF((REAL)(marginX + 76), (REAL)(curY + 12)),
-                     &textWhite);
-        g.DrawString(dev.F5Approved ? L"Đã phê duyệt" : L"Chưa phê duyệt",
-                     -1, &subFont,
-                     PointF((REAL)(marginX + 76), (REAL)(curY + 37)),
-                     &f5Text);
-
-        // Moi USB dang cam deu co hanh dong ro rang. Neu Kernel chua co
-        // identity, click se yeu cau nhan dang lai; khong duyet theo E:/F:.
-        const WCHAR *actionLabel = dev.F5Approved
-            ? L"Xóa whitelist" : L"Thêm whitelist";
-        DrawModernButton(g, marginX + contentW - 316, curY + 26,
-                         145, 29, actionLabel,
-                         Palette::PrimarySoft, Palette::Primary,
-                         Palette::Primary, &dev.F5ApprovalBtnRect);
-        DrawModernButton(g, marginX + contentW - 157, curY + 26,
-                         140, 29, L"Mở USB", Palette::PrimarySoft,
-                         Palette::Primary, Palette::Primary, &dev.OpenBtnRect);
-        curY += rowH + 10;
-      }
-      if (pageCount > 1) {
-        WCHAR pageText[72];
-        StringCchPrintfW(pageText, ARRAYSIZE(pageText),
-                         L"Trang %d/%d", g_App.F5ListPage + 1, pageCount);
-        g.DrawString(pageText, -1, &subFont,
-                     PointF((REAL)marginX, (REAL)(curY + 8)), &f5Text);
-        DrawModernButton(g, marginX + contentW - 240, curY, 104, 28,
-                         L"Trang trước", Palette::Surface,
-                         Palette::Primary, Palette::Primary,
-                         &g_App.F5PagePrevRect);
-        DrawModernButton(g, marginX + contentW - 126, curY, 110, 28,
-                         L"Trang sau", Palette::Surface,
-                         Palette::Primary, Palette::Primary,
-                         &g_App.F5PageNextRect);
+      // F5 co cong tac rieng tren Tong quan (dong nhat voi F1/F2).
+      // Danh sach phe duyet USB van duoc quan ly trong tab USB Whitelist.
+      const int f5CardH = 68;
+      SolidBrush f5Bg(Palette::Surface);
+      Pen f5Border((f5Known && g_App.F5Mode == DlpF5Enforce) ? Palette::Success
+                                                            : Palette::Border,
+                   1.5f);
+      DrawRoundedRect(g, &f5Bg, &f5Border, marginX, curY, contentW, f5CardH,
+                      10);
+      g.DrawString(L"FEATURE 5 — USB WHITELIST", -1, &cardTitleFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 10)), &modeTitle);
+      WCHAR f5Count[176];
+      if (f5Known) {
+        StringCchPrintfW(f5Count, ARRAYSIZE(f5Count),
+                         L"%lu USB đã duyệt | F5: %s", g_App.F5ApprovalCount,
+                         g_App.F5Mode == DlpF5Enforce
+                             ? L"BẬT"
+                             : (g_App.F5Mode == DlpF5Audit ? L"AUDIT" : L"TẮT"));
       } else {
+        StringCchCopyW(f5Count, ARRAYSIZE(f5Count),
+                       L"Chưa đọc được trạng thái USB Whitelist từ Kernel");
+      }
+      g.DrawString(f5Count, -1, &subFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 34)), &modeDesc);
+      DrawModernButton(g, marginX + contentW - 308, curY + 19, 177, 30,
+                       L"Quản lý whitelist", Palette::PrimarySoft,
+                       Palette::Primary, Palette::Primary,
+                       &g_App.F5ManageNavRect);
+      const int f5SwX = marginX + contentW - 74;
+      const int f5SwY = curY + 12;
+      DrawToggleSwitch(g, f5SwX, f5SwY,
+                       f5Known && g_App.F5Mode == DlpF5Enforce,
+                       &g_App.F5ToggleRect);
+      Font f5BadgeFont(L"Segoe UI", 9, FontStyleBold, UnitPixel);
+      SolidBrush f5SwitchText((f5Known && g_App.F5Mode == DlpF5Enforce)
+                                  ? Palette::Success
+                                  : (!f5Known ? Palette::Warning
+                                              : Palette::TextMuted));
+      RectF f5SwLabelRect((REAL)(f5SwX - 10), (REAL)(f5SwY + 30), 76.0f, 16.0f);
+      g.DrawString(!g_App.bConnected
+                       ? L"CHƯA KẾT NỐI"
+                       : (!g_App.F5Supported
+                              ? L"CHƯA RÕ"
+                              : (g_App.F5Mode == DlpF5Enforce
+                                     ? L"ĐANG BẬT"
+                                     : (g_App.F5Mode == DlpF5Audit
+                                            ? L"AUDIT"
+                                            : L"ĐÃ TẮT"))),
+                   -1, &f5BadgeFont, f5SwLabelRect, &sfC, &f5SwitchText);
+
+      curY += f5CardH + 10;
+
+      // B. Danh sách thiết bị USB
+      WCHAR secTitle[128];
+      StringCchPrintfW(secTitle, 128, L"Thiết bị USB đang kết nối (%d)",
+                       g_App.UsbCount);
+      SolidBrush secColor(Palette::TextSecondary);
+      g.DrawString(secTitle, -1, &sectionFont,
+                   PointF((REAL)marginX, (REAL)curY), &secColor);
+
+      curY += 22;
+
+      const int alertH = 68;
+      if (g_App.UsbCount == 0) {
+        int emptyH = 82;
+        SolidBrush emptyBg(Palette::SurfaceSubtle);
+        Pen emptyPen(Palette::Border, 1.0f);
+        DrawRoundedRect(g, &emptyBg, &emptyPen, marginX, curY, contentW, emptyH,
+                        8);
+
+        DrawUsbIcon(g, marginX + 20, curY + 19, 44, FALSE);
+
+        SolidBrush eTitle(Palette::TextSecondary);
+        g.DrawString(
+            L"Chưa phát hiện thiết bị lưu trữ USB nào đang cắm vào máy tính",
+            -1, &cardTitleFont, PointF((REAL)(marginX + 76), (REAL)(curY + 18)),
+            &eTitle);
+
+        SolidBrush eSub(Palette::TextMuted);
+        g.DrawString(
+            L"Hãy cắm ổ USB Flash Drive vào máy ảo. Ứng dụng sẽ tự động "
+            L"nhận diện và bảo vệ ngay lập tức.",
+            -1, &subFont, PointF((REAL)(marginX + 76), (REAL)(curY + 42)),
+            &eSub);
+
+        curY += emptyH + 10;
+      } else {
+        const int cardH = 74;
+        const int cardStep = cardH + 8;
+        const int availableForUsb = max(cardStep, (footY - 8 - alertH - 8) - curY);
+        int maxVisibleCards = 4;
+        if (g_App.UsbCount * cardStep > availableForUsb) {
+          maxVisibleCards = max(1, (availableForUsb - 20) / cardStep);
+          if (maxVisibleCards > 4)
+            maxVisibleCards = 4;
+        }
+        int visibleUsbCount = min(g_App.UsbCount, maxVisibleCards);
+        for (int i = 0; i < visibleUsbCount; i++) {
+          UsbDeviceInfo &dev = g_App.UsbList[i];
+          const BOOL isProtected = f1Known && g_App.MasterDlpEnabled;
+
+          SetRect(&dev.CardRect, marginX, curY, marginX + contentW,
+                  curY + cardH);
+
+          SolidBrush cBg(Palette::Surface);
+          Pen cPen(isProtected ? Palette::Success : Palette::Border, 1.2f);
+          DrawRoundedRect(g, &cBg, &cPen, marginX, curY, contentW, cardH, 10);
+
+          DrawUsbIcon(g, marginX + 16, curY + 14, 44, isProtected);
+
+          // Tên USB & File System
+          RectF nameRect((REAL)(marginX + 74), (REAL)(curY + 9),
+                         (REAL)max(120, contentW - 380), 20.0f);
+          g.DrawString(dev.DisplayName, -1, &cardTitleFont, nameRect,
+                       &clipEllipsis, &textWhite);
+
+          // Thông tin dung lượng và định dạng
+          WCHAR capBuf[128];
+          if (dev.TotalBytes != 0) {
+            double usedGB = (double)(dev.TotalBytes - dev.FreeBytes) /
+                            (1024.0 * 1024.0 * 1024.0);
+            double totalGB =
+                (double)dev.TotalBytes / (1024.0 * 1024.0 * 1024.0);
+            StringCchPrintfW(capBuf, ARRAYSIZE(capBuf),
+                             L"Định dạng: %s • Đã dùng %.1f / %.1f GB",
+                             dev.FileSystem, usedGB, totalGB);
+          } else {
+            StringCchPrintfW(
+                capBuf, ARRAYSIZE(capBuf),
+                L"USB đã kết nối • Không đọc được thông tin dung lượng");
+          }
+
+          SolidBrush capTxt(Palette::TextMuted);
+          RectF capRect((REAL)(marginX + 74), (REAL)(curY + 30),
+                        (REAL)max(120, contentW - 380), 18.0f);
+          g.DrawString(capBuf, -1, &subFont, capRect, &clipEllipsis, &capTxt);
+
+          // Thanh tiến trình dung lượng
+          if (dev.TotalBytes != 0) {
+            DrawStorageBar(g, marginX + 74, curY + 52, 210, 6, dev.TotalBytes,
+                           dev.FreeBytes);
+          }
+
+          const WCHAR *usbPolicy =
+              !g_App.bConnected
+                  ? L"CHƯA XÁC NHẬN"
+                  : (f5Known && g_App.F5Mode == DlpF5Enforce)
+                        ? (dev.F5Approved ? L"ĐÃ DUYỆT" : L"CHƯA DUYỆT")
+                        : (!g_App.F1PolicyKnown
+                               ? L"CHƯA RÕ"
+                               : (g_App.MasterDlpEnabled ? L"CHỐNG GHI: ON"
+                                                         : L"CHỐNG GHI: OFF"));
+          const Color policyBg =
+              !g_App.bConnected
+                  ? Palette::WarningSoft
+                  : ((f5Known && g_App.F5Mode == DlpF5Enforce)
+                         ? (dev.F5Approved ? Palette::SuccessSoft
+                                           : Palette::DangerSoft)
+                         : (!g_App.F1PolicyKnown
+                                ? Palette::WarningSoft
+                                : (g_App.MasterDlpEnabled
+                                       ? Palette::SuccessSoft
+                                       : Palette::SurfaceSubtle)));
+          const Color policyFg =
+              !g_App.bConnected
+                  ? Palette::Warning
+                  : ((f5Known && g_App.F5Mode == DlpF5Enforce)
+                         ? (dev.F5Approved ? Palette::Success : Palette::Danger)
+                         : (!g_App.F1PolicyKnown
+                                ? Palette::Warning
+                                : (g_App.MasterDlpEnabled ? Palette::Success
+                                                          : Palette::TextMuted)));
+          // Trang Tong quan chi xem thiet bi va mo Explorer.
+          SetRectEmpty(&dev.F5ApprovalBtnRect);
+          DrawModernButton(g, marginX + contentW - 140, curY + 23, 124, 28,
+                           usbPolicy, policyBg, policyBg, policyFg, NULL);
+          DrawModernButton(g, marginX + contentW - 295, curY + 23, 142, 28,
+                           L"Mở USB (Explorer)", Palette::PrimarySoft,
+                           Palette::Primary, Palette::Primary,
+                           &dev.OpenBtnRect);
+
+          curY += cardStep;
+        }
+        if (g_App.UsbCount > visibleUsbCount) {
+          WCHAR moreUsb[96];
+          StringCchPrintfW(moreUsb, ARRAYSIZE(moreUsb),
+                           L"Còn %d thiết bị USB khác đang kết nối.",
+                           g_App.UsbCount - visibleUsbCount);
+          SolidBrush moreText(Palette::TextMuted);
+          g.DrawString(moreUsb, -1, &subFont, PointF((REAL)marginX, (REAL)curY),
+                       &moreText);
+          curY += 20;
+        }
+      }
+
+      // C. Cảnh báo vi phạm gần nhất
+      SolidBrush alBg(g_App.HasBlockedEvent ? Palette::DangerSoft
+                                            : Palette::SurfaceSubtle);
+      Pen alPen(g_App.HasBlockedEvent ? Palette::Danger : Palette::Border,
+                1.0f);
+      DrawRoundedRect(g, &alBg, &alPen, marginX, curY, contentW, alertH, 8);
+
+      if (g_App.HasBlockedEvent) {
+        SolidBrush rTitle(Palette::Danger);
+        WCHAR alTitle[128];
+        StringCchPrintfW(alTitle, 128, L"Mới nhất · %s · Đã chặn truy cập USB",
+                         g_App.LastEvent.TimeStr);
+        g.DrawString(alTitle, -1, &boldFont,
+                     PointF((REAL)(marginX + 16), (REAL)(curY + 8)), &rTitle);
+
+        WCHAR alDetail[256];
+        StringCchPrintfW(alDetail, 256, L"%s (PID %u) · %s · %s",
+                         g_App.LastEvent.ProcessName, g_App.LastEvent.ProcessId,
+                         g_App.LastEvent.ActionStr, g_App.LastEvent.FileName);
+        SolidBrush rBody(Palette::DangerText);
+        RectF detailRect((REAL)(marginX + 16), (REAL)(curY + 27),
+                         (REAL)(contentW - 32), 18.0f);
+        g.DrawString(alDetail, -1, &subFont, detailRect, &clipEllipsis, &rBody);
+
+        SolidBrush rNote(Palette::TextMuted);
+        g.DrawString(L"→ Đã tự động lưu vào DlpEvents.log. Chuyển sang tab "
+                     L"'Nhật ký kiểm toán' để xem chi tiết.",
+                     -1, &subFont,
+                     PointF((REAL)(marginX + 16), (REAL)(curY + 46)), &rNote);
+      } else {
+        const WCHAR *currentPolicy =
+            (!g_App.bConnected || !g_App.F1PolicyKnown)
+                ? L"Chưa xác nhận trạng thái bảo vệ"
+                : (g_App.MasterDlpEnabled
+                       ? L"Bảo vệ USB đang bật (Chặn ghi/sửa/xóa)"
+                       : L"Bảo vệ USB đang tắt");
+        const Color currentColor =
+            (!g_App.bConnected || !g_App.F1PolicyKnown)
+                ? Palette::Warning
+                : (g_App.MasterDlpEnabled ? Palette::Success
+                                          : Palette::Warning);
+        SolidBrush sTitle(currentColor);
+        g.DrawString(currentPolicy, -1, &boldFont,
+                     PointF((REAL)(marginX + 16), (REAL)(curY + 12)), &sTitle);
+
+        SolidBrush sSub(Palette::TextMuted);
+        g.DrawString(
+            g_App.bConnected
+                ? L"Chưa có sự kiện bị chặn trong phiên này. Chi tiết sẽ xuất "
+                  L"hiện tại đây và trong Nhật ký."
+                : L"Kết nối driver để xác nhận và áp dụng chính sách bảo vệ "
+                  L"USB.",
+            -1, &subFont, PointF((REAL)(marginX + 16), (REAL)(curY + 34)),
+            &sSub);
+      }
+
+    } else if (g_App.CurrentTab == 1) {
+      // TAB 1: QUAN LY USB WHITELIST RIENG, KHONG TRON VOI F1/F2.
+      const BOOL f5Known = g_App.bConnected && g_App.F5Supported;
+      const int f5PolicyH = 112;
+      SolidBrush f5Bg(Palette::Surface);
+      Pen f5Border((f5Known && g_App.F5Mode == DlpF5Enforce) ? Palette::Success
+                                                            : Palette::Border,
+                   1.5f);
+      DrawRoundedRect(g, &f5Bg, &f5Border, marginX, curY, contentW, f5PolicyH,
+                      10);
+      g.DrawString(L"BẢO VỆ USB WHITELIST — FEATURE 5", -1, &cardTitleFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 10)), &textWhite);
+      SolidBrush f5Text(Palette::TextMuted);
+      WCHAR f5Summary[144];
+      StringCchPrintfW(f5Summary, ARRAYSIZE(f5Summary),
+                       L"Đã phê duyệt: %lu thiết bị  |  USB đang cắm: %d",
+                       g_App.F5ApprovalCount, g_App.UsbCount);
+      g.DrawString(f5Summary, -1, &subFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 34)), &f5Text);
+      g.DrawString(
+          L"Chọn USB bên dưới để thêm hoặc xóa khỏi danh sách được phép.", -1,
+          &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 57)), &f5Text);
+      RectF noteRect((REAL)(marginX + 18), (REAL)(curY + 80),
+                     (REAL)(contentW - 36), 20.0f);
+      g.DrawString(
+          g_App.F5ActionNote[0] != L'\0'
+              ? g_App.F5ActionNote
+              : (f5Known && g_App.F5Mode == DlpF5Enforce &&
+                 g_App.F5ApprovalCount == 0)
+                    ? L"Whitelist trống: các USB chưa được duyệt sẽ "
+                      L"bị chặn truy cập."
+                    : L"Công tắc USB Whitelist nằm ở trang Tổng quan.",
+          -1, &subFont, noteRect, &clipEllipsis, &f5Text);
+      Font f5BadgeFont(L"Segoe UI", 9, FontStyleBold, UnitPixel);
+      SolidBrush f5SwitchText((f5Known && g_App.F5Mode == DlpF5Enforce)
+                                  ? Palette::Success
+                                  : (!f5Known ? Palette::Warning
+                                              : Palette::TextMuted));
+      g.DrawString(!f5Known
+                       ? L"F5: CHƯA RÕ"
+                       : (g_App.F5Mode == DlpF5Enforce
+                              ? L"F5: ĐANG BẬT"
+                              : (g_App.F5Mode == DlpF5Audit ? L"F5: AUDIT"
+                                                            : L"F5: ĐÃ TẮT")),
+                   -1, &f5BadgeFont,
+                   PointF((REAL)(marginX + contentW - 120), (REAL)(curY + 14)),
+                   &f5SwitchText);
+      curY += f5PolicyH + 12;
+
+      WCHAR connectedTitle[128];
+      StringCchPrintfW(connectedTitle, ARRAYSIZE(connectedTitle),
+                       L"USB đang kết nối (%d)", g_App.UsbCount);
+      g.DrawString(connectedTitle, -1, &sectionFont,
+                   PointF((REAL)marginX, (REAL)curY), &textWhite);
+      curY += 24;
+
+      if (g_App.UsbCount == 0) {
         SetRectEmpty(&g_App.F5PagePrevRect);
         SetRectEmpty(&g_App.F5PageNextRect);
-      }
-    }
+        SolidBrush emptyBg(Palette::SurfaceSubtle);
+        Pen emptyBorder(Palette::Border, 1.0f);
+        DrawRoundedRect(g, &emptyBg, &emptyBorder, marginX, curY, contentW, 96,
+                        10);
+        DrawUsbIcon(g, marginX + 18, curY + 24, 46, FALSE);
+        g.DrawString(L"Chưa có USB nào đang cắm", -1, &cardTitleFont,
+                     PointF((REAL)(marginX + 82), (REAL)(curY + 21)),
+                     &textWhite);
+        g.DrawString(L"Cắm USB vào máy, danh sách sẽ tự xuất hiện tại đây.",
+                     -1, &subFont,
+                     PointF((REAL)(marginX + 82), (REAL)(curY + 49)), &f5Text);
+      } else {
+        const int pageCount = (g_App.UsbCount + 3) / 4;
+        if (g_App.F5ListPage < 0 || g_App.F5ListPage >= pageCount)
+          g_App.F5ListPage = 0;
+        const int startIndex = g_App.F5ListPage * 4;
+        const int endIndex = min(startIndex + 4, g_App.UsbCount);
+        for (int i = startIndex; i < endIndex; ++i) {
+          UsbDeviceInfo &dev = g_App.UsbList[i];
+          const int rowH = 74;
+          SolidBrush rowBg(Palette::Surface);
+          Pen rowBorder(dev.F5Approved ? Palette::Success : Palette::Border,
+                        1.0f);
+          DrawRoundedRect(g, &rowBg, &rowBorder, marginX, curY, contentW, rowH,
+                          9);
+          DrawUsbIcon(g, marginX + 16, curY + 14, 45, dev.F5Approved);
+          RectF nameRect((REAL)(marginX + 76), (REAL)(curY + 11),
+                         (REAL)max(120, contentW - 404), 22.0f);
+          g.DrawString(dev.DisplayName, -1, &cardTitleFont, nameRect,
+                       &clipEllipsis, &textWhite);
+          g.DrawString(dev.F5Approved ? L"Đã phê duyệt" : L"Chưa phê duyệt", -1,
+                       &subFont, PointF((REAL)(marginX + 76), (REAL)(curY + 36)),
+                       &f5Text);
 
-  } else if (g_App.CurrentTab == 2) {
-    // ==========================================
-    // TAB 2: PHẠM VI & CHÍNH SÁCH BẢO VỆ (SECURITY SCOPE)
-    // ==========================================
-
-    // Card 1: Các thao tác ĐƯỢC PHÉP
-    int allowedCardH = 132;
-    SolidBrush allowBg(Palette::Surface);
-    Pen allowPen(Palette::Success, 1.2f);
-    DrawRoundedRect(g, &allowBg, &allowPen, marginX, curY, contentW,
-                    allowedCardH, 8);
-
-    SolidBrush allowTitle(Palette::Success);
-    g.DrawString(L"THAO TÁC ĐƯỢC PHÉP (ALLOWED)", -1, &cardTitleFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 14)), &allowTitle);
-
-    SolidBrush allowBody(Palette::TextSecondary);
-    g.DrawString(L"• Cho phép mở ổ đĩa USB trong Windows File Explorer (E:\\, "
-                 L"F:\\...) và duyệt cây thư mục.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 40)),
-                 &allowBody);
-    g.DrawString(L"• Cho phép mở và đọc file trên USB bằng Word, Excel, VS "
-                 L"Code, Notepad và mọi ứng dụng khác.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 62)),
-                 &allowBody);
-    g.DrawString(L"• Cho phép chỉnh sửa nội dung trong bộ nhớ RAM của ứng dụng "
-                 L"khi đang làm việc.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 84)),
-                 &allowBody);
-    g.DrawString(L"• Cho phép 'Save As' (Lưu tệp bản sao) từ USB sang các ổ "
-                 L"đĩa cục bộ trên máy tính (C:\\, D:\\...).",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 106)),
-                 &allowBody);
-
-    curY += allowedCardH + 16;
-
-    // Card 2: Các thao tác BỊ CHẶN TUYỆT ĐỐI (BLOCKED)
-    int blockCardH = 180;
-    SolidBrush blockBg(Palette::Surface);
-    Pen blockPen(Palette::Danger, 1.2f);
-    DrawRoundedRect(g, &blockBg, &blockPen, marginX, curY, contentW, blockCardH,
-                    8);
-
-    SolidBrush blockTitle(Palette::Danger);
-    g.DrawString(L"THAO TÁC BỊ CHẶN TUYỆT ĐỐI TẦNG KERNEL "
-                 L"(STATUS_MEDIA_WRITE_PROTECTED)",
-                 -1, &cardTitleFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 14)), &blockTitle);
-
-    SolidBrush blockBody(Palette::TextSecondary);
-    g.DrawString(L"• CHẶN LƯU VÀO USB (Ctrl + S): Chặn hoàn toàn thao tác ghi "
-                 L"lại dữ liệu đã sửa vào file trên USB.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 40)),
-                 &blockBody);
-    g.DrawString(L"• CHẶN TỰ ĐỘNG LƯU (AutoSave): Chặn mọi tiến trình ứng dụng "
-                 L"ngầm cố gắng lưu tự động lên USB.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 62)),
-                 &blockBody);
-    g.DrawString(L"• CHẶN SAVE AS SANG USB: Chặn lưu file mới hoặc tạo bản sao "
-                 L"vào bất kỳ thư mục nào trên USB.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 84)),
-                 &blockBody);
-    g.DrawString(L"• CHẶN GHI ĐÈ FILE CŨ: Chặn mở với cờ FILE_OVERWRITE / "
-                 L"FILE_SUPERSEDE và chặn thu hẹp kích thước file.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 106)),
-                 &blockBody);
-    g.DrawString(L"• CHẶN TẠO FILE TẠM TRÊN USB: Chặn ứng dụng tạo các tệp tin "
-                 L"tạm (.tmp, ~$xxx) trên phân vùng USB.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 128)),
-                 &blockBody);
-    g.DrawString(L"• CHẶN ĐỔI TÊN & XÓA: Chặn đổi tên (SetRenameInfo) hoặc xóa "
-                 L"file/thư mục (SetDispositionInfo).",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 150)),
-                 &blockBody);
-
-    curY += blockCardH + 16;
-
-    // Card 2b (V3.3): Cơ chế Chặn thực thi USB (Unified USB Execution
-    // Protection)
-    int execCardH = 110;
-    SolidBrush execBg(Palette::Surface);
-    Pen execPen(Palette::Primary, 1.2f);
-    DrawRoundedRect(g, &execBg, &execPen, marginX, curY, contentW, execCardH,
-                    8);
-
-    SolidBrush execTitle(Palette::Primary);
-    g.DrawString(L"CHÍNH SÁCH CHẶN THỰC THI USB (FEATURE 2 — UNIFIED EXECUTION "
-                 L"PROTECTION)",
-                 -1, &cardTitleFont,
-                 PointF((REAL)(marginX + 18), (REAL)(curY + 14)), &execTitle);
-
-    SolidBrush execBody(Palette::TextSecondary);
-    g.DrawString(
-        L"• PE Execution Guard (Kernel): Chặn khởi tạo tiến trình nhị phân "
-        L"(.exe, .com, .scr) từ USB qua PsSetCreateProcessNotifyRoutineEx.",
-        -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 38)),
-        &execBody);
-    g.DrawString(
-        L"• Script Host Guard (Minifilter): Nhận diện và chặn CMD / PowerShell "
-        L"/ WSH mở file script (.bat, .cmd, .ps1, .vbs, .js) trên USB.",
-        -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 58)),
-        &execBody);
-    g.DrawString(L"• Application Policy (AppLocker): Hạn chế installer (.msi, "
-                 L".msp) và module theo biến đường dẫn %HOT% và %REMOVABLE%.",
-                 -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 78)),
-                 &execBody);
-
-    curY += execCardH + 16;
-
-    // Card 3: Cơ chế kỹ thuật Minifilter
-    int techCardH = 76;
-    SolidBrush techBg(Palette::SurfaceSubtle);
-    Pen techPen(Palette::Border, 1.0f);
-    DrawRoundedRect(g, &techBg, &techPen, marginX, curY, contentW, techCardH,
-                    8);
-
-    SolidBrush techTitle(Palette::Text);
-    g.DrawString(L"Cơ chế bảo vệ Minifilter Driver (Altitude 370050)", -1,
-                 &boldFont, PointF((REAL)(marginX + 18), (REAL)(curY + 12)),
-                 &techTitle);
-    SolidBrush techBody(Palette::TextMuted);
-    g.DrawString(
-        L"Driver chặn lọc tại Pre-Create / Pre-Write / Pre-SetInfo và có động "
-        L"cơ Rollback dự phòng.\nMọi hành vi vi phạm sẽ bị chặn ngay lập tức "
-        L"và ghi nhận vào Nhật ký kiểm toán thời gian thực.",
-        -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 34)),
-        &techBody);
-
-  } else if (g_App.CurrentTab == 3) {
-    // ==========================================
-    // TAB 3: NHẬT KÝ KIỂM TOÁN (AUDIT LOGS)
-    // ==========================================
-
-    SolidBrush secColor(Palette::TextMuted);
-    WCHAR logSecTitle[128];
-    StringCchPrintfW(logSecTitle, 128, L"Sự kiện gần đây (%d)",
-                     g_App.EventCount);
-    g.DrawString(logSecTitle, -1, &sectionFont,
-                 PointF((REAL)marginX, (REAL)curY), &secColor);
-
-    // Nút Mở File Log vật lý & Xóa log
-    int logBtnW = 160;
-    int logBtnH = 26;
-    int logBtnX = marginX + contentW - logBtnW;
-    DrawModernButton(g, logBtnX, curY - 4, logBtnW, logBtnH,
-                     L"↗ Mở File DlpEvents.log", Palette::Border,
-                     Palette::Primary, Palette::Primary, &g_App.BtnOpenLogFile);
-
-    logBtnX -= 110;
-    DrawModernButton(g, logBtnX, curY - 4, 100, logBtnH, L"✕ Xóa hiển thị",
-                     Palette::Border, Palette::TextMuted,
-                     Palette::TextSecondary, &g_App.BtnClearLogs);
-
-    curY += 28;
-
-    // BẢNG DANH SÁCH SỰ KIỆN
-    int tableH = 340;
-    SolidBrush tableBg(Palette::SurfaceSubtle);
-    Pen tablePen(Palette::Border, 1.0f);
-    DrawRoundedRect(g, &tableBg, &tablePen, marginX, curY, contentW, tableH, 8);
-
-    // Header bảng
-    SolidBrush thBg(Palette::SurfaceSubtle);
-    g.FillRectangle(&thBg, marginX, curY, contentW, 28);
-    g.DrawLine(&tablePen, marginX, curY + 28, marginX + contentW, curY + 28);
-
-    SolidBrush thText(Palette::TextMuted);
-    const int procX = marginX + 88;
-    const int procW = (contentW * 24) / 100;
-    const int fileX = procX + procW + 12;
-    const int fileW = (contentW * 29) / 100;
-    const int actionX = fileX + fileW + 12;
-    const int actionW = marginX + contentW - 12 - actionX;
-    g.DrawString(L"GIỜ", -1, &badgeFont,
-                 PointF((REAL)(marginX + 12), (REAL)(curY + 8)), &thText);
-    g.DrawString(L"TIẾN TRÌNH", -1, &badgeFont,
-                 PointF((REAL)procX, (REAL)(curY + 8)), &thText);
-    g.DrawString(L"FILE", -1, &badgeFont, PointF((REAL)fileX, (REAL)(curY + 8)),
-                 &thText);
-    g.DrawString(L"HÀNH VI · KẾT QUẢ", -1, &badgeFont,
-                 PointF((REAL)actionX, (REAL)(curY + 8)), &thText);
-    StringFormat rowFormat;
-    rowFormat.SetTrimming(StringTrimmingEllipsisCharacter);
-    rowFormat.SetFormatFlags(StringFormatFlagsNoWrap);
-
-    int rowY = curY + 30;
-
-    if (g_App.EventCount == 0) {
-      SolidBrush noEv(Palette::TextMuted);
-      g.DrawString(
-          L"Chưa có sự kiện nào được ghi nhận. Khi driver chặn tạo, ghi, sửa, "
-          L"đổi tên hoặc xóa file trên USB, thông tin sẽ hiển thị tại đây.",
-          -1, &subFont, PointF((REAL)(marginX + 16), (REAL)(curY + 60)), &noEv);
-    } else {
-      int displayCount = (g_App.EventCount > 9) ? 9 : g_App.EventCount;
-      for (int i = 0; i < displayCount; i++) {
-        BlockEvent &ev = g_App.EventHistory[i];
-
-        if (i % 2 == 1) {
-          SolidBrush altBg(Palette::SurfaceSubtle);
-          g.FillRectangle(&altBg, marginX + 1, rowY, contentW - 2, 32);
+          // Moi USB dang cam deu co hanh dong ro rang. Neu Kernel chua co
+          // identity, click se yeu cau nhan dang lai; khong duyet theo E:/F:.
+          const WCHAR *actionLabel =
+              dev.F5Approved ? L"Xóa whitelist" : L"Thêm whitelist";
+          DrawModernButton(g, marginX + contentW - 316, curY + 22, 145, 29,
+                           actionLabel, Palette::PrimarySoft, Palette::Primary,
+                           Palette::Primary, &dev.F5ApprovalBtnRect);
+          DrawModernButton(g, marginX + contentW - 157, curY + 22, 140, 29,
+                           L"Mở USB", Palette::PrimarySoft, Palette::Primary,
+                           Palette::Primary, &dev.OpenBtnRect);
+          curY += rowH + 8;
         }
-
-        // Giờ
-        SolidBrush timeTxt(Palette::TextMuted);
-        g.DrawString(ev.TimeStr, -1, &codeFont,
-                     PointF((REAL)(marginX + 12), (REAL)(rowY + 8)), &timeTxt);
-
-        // Tiến trình
-        WCHAR procBuf[128];
-        StringCchPrintfW(procBuf, 128, L"%s (%u)", ev.ProcessName,
-                         ev.ProcessId);
-        SolidBrush procTxt(Palette::Text);
-        RectF procRect((REAL)procX, (REAL)(rowY + 6), (REAL)procW, 22.0f);
-        g.DrawString(procBuf, -1, &boldFont, procRect, &rowFormat, &procTxt);
-
-        // File
-        SolidBrush fileTxt(Palette::TextSecondary);
-        RectF fileRect((REAL)fileX, (REAL)(rowY + 6), (REAL)fileW, 22.0f);
-        g.DrawString(ev.FileName, -1, &subFont, fileRect, &rowFormat, &fileTxt);
-
-        // Kết quả
-        if (ev.IsViolation) {
-          SolidBrush resTxt(Palette::Danger);
-          WCHAR actionResult[160];
-          StringCchPrintfW(actionResult, ARRAYSIZE(actionResult), L"%s · %s",
-                           ev.ActionStr, ev.ResultStr);
-          RectF actionRect((REAL)actionX, (REAL)(rowY + 6), (REAL)actionW,
-                           22.0f);
-          g.DrawString(actionResult, -1, &boldFont, actionRect, &rowFormat,
-                       &resTxt);
+        if (pageCount > 1) {
+          WCHAR pageText[72];
+          StringCchPrintfW(pageText, ARRAYSIZE(pageText), L"Trang %d/%d",
+                           g_App.F5ListPage + 1, pageCount);
+          g.DrawString(pageText, -1, &subFont,
+                       PointF((REAL)marginX, (REAL)(curY + 6)), &f5Text);
+          DrawModernButton(g, marginX + contentW - 240, curY, 104, 28,
+                           L"Trang trước", Palette::Surface, Palette::Primary,
+                           Palette::Primary, &g_App.F5PagePrevRect);
+          DrawModernButton(g, marginX + contentW - 126, curY, 110, 28,
+                           L"Trang sau", Palette::Surface, Palette::Primary,
+                           Palette::Primary, &g_App.F5PageNextRect);
         } else {
-          SolidBrush resTxt(Palette::Success);
-          WCHAR actionResult[160];
-          StringCchPrintfW(actionResult, ARRAYSIZE(actionResult), L"%s · %s",
-                           ev.ActionStr, ev.ResultStr);
-          RectF actionRect((REAL)actionX, (REAL)(rowY + 6), (REAL)actionW,
-                           22.0f);
-          g.DrawString(actionResult, -1, &boldFont, actionRect, &rowFormat,
-                       &resTxt);
+          SetRectEmpty(&g_App.F5PagePrevRect);
+          SetRectEmpty(&g_App.F5PageNextRect);
         }
+      }
 
-        rowY += 34;
+    } else if (g_App.CurrentTab == 2) {
+      // ==========================================
+      // TAB 2: PHẠM VI & CHÍNH SÁCH BẢO VỆ (SECURITY SCOPE)
+      // ==========================================
+
+      // Card 1: Các thao tác ĐƯỢC PHÉP
+      int allowedCardH = 124;
+      SolidBrush allowBg(Palette::Surface);
+      Pen allowPen(Palette::Success, 1.2f);
+      DrawRoundedRect(g, &allowBg, &allowPen, marginX, curY, contentW,
+                      allowedCardH, 8);
+
+      SolidBrush allowTitle(Palette::Success);
+      g.DrawString(L"THAO TÁC ĐƯỢC PHÉP (ALLOWED)", -1, &cardTitleFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 10)),
+                   &allowTitle);
+
+      SolidBrush allowBody(Palette::TextSecondary);
+      g.DrawString(L"• Cho phép mở ổ đĩa USB trong Windows File Explorer "
+                   L"(E:\\, F:\\...) và duyệt cây thư mục.",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 34)),
+                   &allowBody);
+      g.DrawString(L"• Cho phép mở và đọc file trên USB bằng Word, Excel, VS "
+                   L"Code, Notepad và mọi ứng dụng khác.",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 54)),
+                   &allowBody);
+      g.DrawString(L"• Cho phép chỉnh sửa nội dung trong bộ nhớ RAM của ứng "
+                   L"dụng khi đang làm việc.",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 74)),
+                   &allowBody);
+      g.DrawString(L"• Cho phép 'Save As' (Lưu tệp bản sao) từ USB sang các ổ "
+                   L"đĩa cục bộ trên máy tính (C:\\, D:\\...).",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 94)),
+                   &allowBody);
+
+      curY += allowedCardH + 10;
+
+      // Card 2: Các thao tác BỊ CHẶN TUYỆT ĐỐI (BLOCKED)
+      int blockCardH = 166;
+      SolidBrush blockBg(Palette::Surface);
+      Pen blockPen(Palette::Danger, 1.2f);
+      DrawRoundedRect(g, &blockBg, &blockPen, marginX, curY, contentW,
+                      blockCardH, 8);
+
+      SolidBrush blockTitle(Palette::Danger);
+      g.DrawString(L"THAO TÁC BỊ CHẶN TUYỆT ĐỐI TẦNG KERNEL "
+                   L"(STATUS_MEDIA_WRITE_PROTECTED)",
+                   -1, &cardTitleFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 10)),
+                   &blockTitle);
+
+      SolidBrush blockBody(Palette::TextSecondary);
+      g.DrawString(L"• CHẶN LƯU VÀO USB (Ctrl + S): Chặn hoàn toàn thao tác "
+                   L"ghi lại dữ liệu đã sửa vào file trên USB.",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 34)),
+                   &blockBody);
+      g.DrawString(L"• CHẶN TỰ ĐỘNG LƯU (AutoSave): Chặn mọi tiến trình ứng "
+                   L"dụng ngầm cố gắng lưu tự động lên USB.",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 54)),
+                   &blockBody);
+      g.DrawString(L"• CHẶN SAVE AS SANG USB: Chặn lưu file mới hoặc tạo bản "
+                   L"sao vào bất kỳ thư mục nào trên USB.",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 74)),
+                   &blockBody);
+      g.DrawString(L"• CHẶN GHI ĐÈ FILE CŨ: Chặn mở với cờ FILE_OVERWRITE / "
+                   L"FILE_SUPERSEDE và chặn thu hẹp kích thước file.",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 94)),
+                   &blockBody);
+      g.DrawString(L"• CHẶN TẠO FILE TẠM TRÊN USB: Chặn ứng dụng tạo các tệp "
+                   L"tin tạm (.tmp, ~$xxx) trên phân vùng USB.",
+                   -1, &subFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 114)),
+                   &blockBody);
+      g.DrawString(L"• CHẶN ĐỔI TÊN & XÓA: Chặn đổi tên (SetRenameInfo) hoặc "
+                   L"xóa file/thư mục (SetDispositionInfo).",
+                   -1, &subFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 134)),
+                   &blockBody);
+
+      curY += blockCardH + 10;
+
+      // Card 2b (V3.3): Cơ chế Chặn thực thi USB (Unified USB Execution
+      // Protection)
+      int execCardH = 102;
+      SolidBrush execBg(Palette::Surface);
+      Pen execPen(Palette::Primary, 1.2f);
+      DrawRoundedRect(g, &execBg, &execPen, marginX, curY, contentW, execCardH,
+                      8);
+
+      SolidBrush execTitle(Palette::Primary);
+      g.DrawString(L"CHÍNH SÁCH CHẶN THỰC THI USB (FEATURE 2 — UNIFIED "
+                   L"EXECUTION PROTECTION)",
+                   -1, &cardTitleFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 10)), &execTitle);
+
+      SolidBrush execBody(Palette::TextSecondary);
+      g.DrawString(
+          L"• PE Execution Guard (Kernel): Chặn khởi tạo tiến trình nhị phân "
+          L"(.exe, .com, .scr) từ USB qua PsSetCreateProcessNotifyRoutineEx.",
+          -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 34)),
+          &execBody);
+      g.DrawString(
+          L"• Script Host Guard (Minifilter): Nhận diện và chặn CMD / "
+          L"PowerShell / WSH mở file script (.bat, .cmd, .ps1, .vbs, .js) "
+          L"trên USB.",
+          -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 54)),
+          &execBody);
+      g.DrawString(L"• Application Policy (AppLocker): Hạn chế installer "
+                   L"(.msi, .msp) và module theo biến đường dẫn %HOT% và "
+                   L"%REMOVABLE%.",
+                   -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 74)),
+                   &execBody);
+
+      curY += execCardH + 10;
+
+      // Card 3: Cơ chế kỹ thuật Minifilter
+      int techCardH = 68;
+      SolidBrush techBg(Palette::SurfaceSubtle);
+      Pen techPen(Palette::Border, 1.0f);
+      DrawRoundedRect(g, &techBg, &techPen, marginX, curY, contentW, techCardH,
+                      8);
+
+      SolidBrush techTitle(Palette::Text);
+      g.DrawString(L"Cơ chế bảo vệ Minifilter Driver (Altitude 370050)", -1,
+                   &boldFont, PointF((REAL)(marginX + 18), (REAL)(curY + 10)),
+                   &techTitle);
+      SolidBrush techBody(Palette::TextMuted);
+      g.DrawString(
+          L"Driver chặn lọc tại Pre-Create / Pre-Write / Pre-SetInfo / "
+          L"Pre-Read / Pre-FSCTL.\nMọi hành vi vi phạm sẽ bị chặn ngay lập tức "
+          L"và ghi nhận vào Nhật ký kiểm toán thời gian thực.",
+          -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 30)),
+          &techBody);
+
+    } else if (g_App.CurrentTab == 3) {
+      // ==========================================
+      // TAB 3: NHẬT KÝ KIỂM TOÁN (AUDIT LOGS)
+      // ==========================================
+
+      SolidBrush secColor(Palette::TextMuted);
+      WCHAR logSecTitle[128];
+      StringCchPrintfW(logSecTitle, 128, L"Sự kiện gần đây (%d)",
+                       g_App.EventCount);
+      g.DrawString(logSecTitle, -1, &sectionFont,
+                   PointF((REAL)marginX, (REAL)curY), &secColor);
+
+      // Nút Mở File Log vật lý & Xóa log
+      int logBtnW = 160;
+      int logBtnH = 26;
+      int logBtnX = marginX + contentW - logBtnW;
+      DrawModernButton(g, logBtnX, curY - 4, logBtnW, logBtnH,
+                       L"↗ Mở File DlpEvents.log", Palette::Border,
+                       Palette::Primary, Palette::Primary,
+                       &g_App.BtnOpenLogFile);
+
+      logBtnX -= 110;
+      DrawModernButton(g, logBtnX, curY - 4, 100, logBtnH, L"✕ Xóa hiển thị",
+                       Palette::Border, Palette::TextMuted,
+                       Palette::TextSecondary, &g_App.BtnClearLogs);
+
+      curY += 28;
+
+      // BẢNG DANH SÁCH SỰ KIỆN
+      int tableH = 340;
+      SolidBrush tableBg(Palette::SurfaceSubtle);
+      Pen tablePen(Palette::Border, 1.0f);
+      DrawRoundedRect(g, &tableBg, &tablePen, marginX, curY, contentW, tableH,
+                      8);
+
+      // Header bảng
+      SolidBrush thBg(Palette::SurfaceSubtle);
+      g.FillRectangle(&thBg, marginX, curY, contentW, 28);
+      g.DrawLine(&tablePen, marginX, curY + 28, marginX + contentW, curY + 28);
+
+      SolidBrush thText(Palette::TextMuted);
+      const int procX = marginX + 88;
+      const int procW = (contentW * 24) / 100;
+      const int fileX = procX + procW + 12;
+      const int fileW = (contentW * 29) / 100;
+      const int actionX = fileX + fileW + 12;
+      const int actionW = marginX + contentW - 12 - actionX;
+      g.DrawString(L"GIỜ", -1, &badgeFont,
+                   PointF((REAL)(marginX + 12), (REAL)(curY + 8)), &thText);
+      g.DrawString(L"TIẾN TRÌNH", -1, &badgeFont,
+                   PointF((REAL)procX, (REAL)(curY + 8)), &thText);
+      g.DrawString(L"FILE", -1, &badgeFont,
+                   PointF((REAL)fileX, (REAL)(curY + 8)), &thText);
+      g.DrawString(L"HÀNH VI · KẾT QUẢ", -1, &badgeFont,
+                   PointF((REAL)actionX, (REAL)(curY + 8)), &thText);
+      StringFormat rowFormat;
+      rowFormat.SetTrimming(StringTrimmingEllipsisCharacter);
+      rowFormat.SetFormatFlags(StringFormatFlagsNoWrap);
+
+      int rowY = curY + 30;
+
+      if (g_App.EventCount == 0) {
+        SolidBrush noEv(Palette::TextMuted);
+        g.DrawString(
+            L"Chưa có sự kiện nào được ghi nhận. Khi driver chặn tạo, ghi, "
+            L"sửa, đổi tên hoặc xóa file trên USB, thông tin sẽ hiển thị tại "
+            L"đây.",
+            -1, &subFont, PointF((REAL)(marginX + 16), (REAL)(curY + 60)),
+            &noEv);
+      } else {
+        int displayCount = (g_App.EventCount > 9) ? 9 : g_App.EventCount;
+        for (int i = 0; i < displayCount; i++) {
+          BlockEvent &ev = g_App.EventHistory[i];
+
+          if (i % 2 == 1) {
+            SolidBrush altBg(Palette::SurfaceSubtle);
+            g.FillRectangle(&altBg, marginX + 1, rowY, contentW - 2, 32);
+          }
+
+          // Giờ
+          SolidBrush timeTxt(Palette::TextMuted);
+          g.DrawString(ev.TimeStr, -1, &codeFont,
+                       PointF((REAL)(marginX + 12), (REAL)(rowY + 8)),
+                       &timeTxt);
+
+          // Tiến trình
+          WCHAR procBuf[160];
+          StringCchPrintfW(procBuf, ARRAYSIZE(procBuf), L"%s (%u)",
+                           ev.ProcessName, ev.ProcessId);
+          SolidBrush procTxt(Palette::Text);
+          RectF procRect((REAL)procX, (REAL)(rowY + 6), (REAL)procW, 22.0f);
+          g.DrawString(procBuf, -1, &boldFont, procRect, &rowFormat, &procTxt);
+
+          // File
+          SolidBrush fileTxt(Palette::TextSecondary);
+          RectF fileRect((REAL)fileX, (REAL)(rowY + 6), (REAL)fileW, 22.0f);
+          g.DrawString(ev.FileName, -1, &subFont, fileRect, &rowFormat,
+                       &fileTxt);
+
+          // Kết quả
+          if (ev.IsViolation) {
+            SolidBrush resTxt(Palette::Danger);
+            WCHAR actionResult[160];
+            StringCchPrintfW(actionResult, ARRAYSIZE(actionResult), L"%s · %s",
+                             ev.ActionStr, ev.ResultStr);
+            RectF actionRect((REAL)actionX, (REAL)(rowY + 6), (REAL)actionW,
+                             22.0f);
+            g.DrawString(actionResult, -1, &boldFont, actionRect, &rowFormat,
+                         &resTxt);
+          } else {
+            SolidBrush resTxt(Palette::Success);
+            WCHAR actionResult[160];
+            StringCchPrintfW(actionResult, ARRAYSIZE(actionResult), L"%s · %s",
+                             ev.ActionStr, ev.ResultStr);
+            RectF actionRect((REAL)actionX, (REAL)(rowY + 6), (REAL)actionW,
+                             22.0f);
+            g.DrawString(actionResult, -1, &boldFont, actionRect, &rowFormat,
+                         &resTxt);
+          }
+
+          rowY += 34;
+        }
       }
     }
-  }
 
-  //
-  // 5. FOOTER STATUS BAR
-  //
-  int footY = height - 26;
-  SolidBrush footColor(Palette::TextMuted);
-  g.DrawString(
-      L"Bảo vệ USB • Log được lưu trong thư mục ứng dụng: DlpEvents.log", -1,
-      &subFont, PointF((REAL)marginX, (REAL)footY), &footColor);
+    //
+    // 5. FOOTER STATUS BAR
+    //
+    SolidBrush footColor(Palette::TextMuted);
+    g.DrawString(
+        L"Bảo vệ USB • Log được lưu trong thư mục ứng dụng: DlpEvents.log", -1,
+        &subFont, PointF((REAL)marginX, (REAL)footY), &footColor);
+  }
 
   BitBlt(hdc, 0, 0, width, height, memDC, 0, 0, SRCCOPY);
 
@@ -2653,23 +2952,26 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
 
   // 2. Nút Quét lại USB
   if (PtInRect(&g_App.BtnRefresh, pt)) {
-    RefreshUsbDevices();
-    BeginF5AutoDiscovery(hWnd);
-    // Khi người dùng quét lại, đọc trạng thái hiện tại từ Kernel (cả CLI cũng
-    // có thể đổi policy).
+    // Đọc trạng thái hiện tại từ Kernel trước (CLI có thể đã đổi policy),
+    // sau đó mới quét USB và khởi động F5 auto-discovery.
     if (g_App.bConnected) {
       QueryDlpPolicyFromDriver();
       QueryExecutionPolicyFromDriver();
       QueryF5PolicyFromDriver();
-      RefreshF5UsbStates();
     }
+    RefreshUsbDevices();
+    BeginF5AutoDiscovery(hWnd);
     InvalidateRect(hWnd, NULL, FALSE);
     return;
   }
 
   // 3. Nút Thử lại / Kết nối Driver
   if (PtInRect(&g_App.BtnReconnect, pt)) {
-    TryConnectDriver();
+    if (!TryConnectDriver() && g_App.bConnected) {
+      QueryDlpPolicyFromDriver();
+      QueryExecutionPolicyFromDriver();
+      QueryF5PolicyFromDriver();
+    }
     RefreshUsbDevices();
     BeginF5AutoDiscovery(hWnd);
     InvalidateRect(hWnd, NULL, FALSE);
@@ -2690,7 +2992,7 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
       InvalidateRect(hWnd, NULL, FALSE);
       return;
     }
-    for (int i = 0; i < min(g_App.UsbCount, 4); i++) {
+    for (int i = 0; i < g_App.UsbCount; i++) {
       if (PtInRect(&g_App.UsbList[i].OpenBtnRect, pt)) {
         ShellExecuteW(NULL, L"explore", g_App.UsbList[i].VolumePath, NULL, NULL,
                       SW_SHOWNORMAL);
@@ -2707,6 +3009,14 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
                     L"Driver chưa sẵn sàng", MB_ICONWARNING);
         return;
       }
+      if (!g_App.F1PolicyKnown && !QueryDlpPolicyFromDriver()) {
+        MessageBoxW(hWnd,
+                    L"Chưa đọc được trạng thái Feature 1 hiện tại từ Kernel. "
+                    L"Hãy thử Quét lại USB.",
+                    L"Trạng thái chưa xác định", MB_ICONWARNING);
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
+      }
       BOOL enable = !g_App.MasterDlpEnabled;
       g_App.BlockFileOpen = FALSE;
       if (!SendDlpPolicyToDriver(enable, FALSE)) {
@@ -2714,6 +3024,7 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
                     L"Không gửi được chính sách tới driver. Kiểm tra kết nối "
                     L"rồi thử lại.",
                     L"Không cập nhật được", MB_ICONERROR);
+        InvalidateRect(hWnd, NULL, FALSE);
         return;
       }
       g_App.MasterDlpEnabled = enable;
@@ -2735,12 +3046,21 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
                     L"Driver chưa sẵn sàng", MB_ICONWARNING);
         return;
       }
+      if (!g_App.F2PolicyKnown && !QueryExecutionPolicyFromDriver()) {
+        MessageBoxW(hWnd,
+                    L"Chưa đọc được trạng thái Feature 2 hiện tại từ Kernel. "
+                    L"Hãy thử Quét lại USB.",
+                    L"Trạng thái chưa xác định", MB_ICONWARNING);
+        InvalidateRect(hWnd, NULL, FALSE);
+        return;
+      }
       BOOL enable = !g_App.ExecBlockEnabled;
       if (!SendExecutionPolicyToDriver(enable, FALSE)) {
         MessageBoxW(hWnd,
                     L"Không gửi được chính sách Feature 2 tới driver. Kiểm tra "
                     L"kết nối rồi thử lại.",
                     L"Không cập nhật được", MB_ICONERROR);
+        InvalidateRect(hWnd, NULL, FALSE);
         return;
       }
       InvalidateRect(hWnd, NULL, FALSE);
@@ -2773,20 +3093,25 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
         }
         UsbDeviceInfo &device = g_App.UsbList[i];
         // Identity co the vua hoan tat sau luc GUI ve xong.
-        InspectF5UsbDevice(device);
+        if (!InspectF5UsbDevice(device)) {
+          StringCchCopyW(g_App.F5ActionNote,
+                         ARRAYSIZE(g_App.F5ActionNote),
+                         L"Chưa truy vấn được trạng thái USB từ Kernel. Hãy "
+                         L"thử Quét lại USB.");
+          InvalidateRect(hWnd, NULL, FALSE);
+          return;
+        }
         if (device.F5IdentityState != 2 || device.F5Identity[0] == L'\0') {
           BOOL requested = TRUE;
           if (device.F5IdentityState == 3) {
             requested = RetryF5UsbIdentity(device);
-            if (requested) {
-              const int index = (int)(device.DriveLetter - L'A');
-              if (index >= 0 && index < 26) {
-                g_App.F5ProbeAttempts[index] = 0;
-                g_App.F5ProbeLastTick[index] = 0;
-              }
-            }
           }
           if (requested) {
+            const int index = (int)(device.DriveLetter - L'A');
+            if (index >= 0 && index < 26) {
+              g_App.F5ProbeAttempts[index] = 0;
+              g_App.F5ProbeLastTick[index] = 0;
+            }
             StringCchCopyW(g_App.F5ActionNote,
                            ARRAYSIZE(g_App.F5ActionNote),
                            L"Đang nhận USB. Đợi vài giây rồi nhấn "
@@ -2853,10 +3178,10 @@ void OnLButtonDown(HWND hWnd, int x, int y) {
                        L"DLP AUDIT LOG                    \n");
           fwprintf(fp, L"======================================================"
                        L"==================================\n");
-          fwprintf(fp, L"Che do: CHAN MO FILE & CHAN THAO TAC (Cho phep vao "
-                       L"USB & xem cay thu muc)\n");
-          fwprintf(fp, L"Moi hanh vi co tinh mo file, tao moi, ghi sua hoac "
-                       L"xoa file tren USB deu bi chan tai day.\n\n");
+          fwprintf(fp, L"Che do: CHONG GHI USB (Read-Only - Cho phep doc, "
+                       L"chan ghi/sua/doi ten/xoa)\n");
+          fwprintf(fp, L"Cac su kien chan ghi (F1), chan thuc thi (F2) va "
+                       L"quyen USB (F5) duoc ghi tai day.\n\n");
           fclose(fp);
         }
       }
@@ -2904,16 +3229,37 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return 0;
   }
 
+  case WM_DLP_CONNECTION_CHANGED: {
+    if (wParam == 1 && g_App.bConnected) {
+      if (!QueryDlpPolicyFromDriver()) {
+        EnterCriticalSection(&g_PortLock);
+        MarkPortDisconnectedLocked(g_App.hPort);
+        LeaveCriticalSection(&g_PortLock);
+      } else {
+        QueryExecutionPolicyFromDriver();
+        QueryF5PolicyFromDriver();
+        RtlZeroMemory(g_App.F5ProbeAttempts, sizeof(g_App.F5ProbeAttempts));
+        RtlZeroMemory(g_App.F5ProbeLastTick, sizeof(g_App.F5ProbeLastTick));
+        RefreshUsbDevices();
+        BeginF5AutoDiscovery(hWnd);
+      }
+    }
+    InvalidateRect(hWnd, NULL, FALSE);
+    return 0;
+  }
+
   // Tự động nhận diện khi người dùng cắm hoặc rút USB
   case WM_DEVICECHANGE: {
-    // A newly inserted USB can reuse a drive letter after surprise removal.
-    if (wParam == DBT_DEVICEREMOVECOMPLETE) {
-      RtlZeroMemory(g_App.F5ProbeAttempts, sizeof(g_App.F5ProbeAttempts));
-      RtlZeroMemory(g_App.F5ProbeLastTick, sizeof(g_App.F5ProbeLastTick));
-    }
     RefreshUsbDevices();
-    if (g_App.hWnd == hWnd)
-      BeginF5AutoDiscovery(hWnd);
+    if (g_App.hWnd == hWnd) {
+      if (wParam == DBT_DEVICEREMOVECOMPLETE && g_App.UsbCount == 0) {
+        KillTimer(hWnd, IDT_DLP_F5_POLL);
+        g_App.F5ScanPollsRemaining = 0;
+        g_App.F5DiscoveryTimedOut = FALSE;
+      } else {
+        BeginF5AutoDiscovery(hWnd);
+      }
+    }
     InvalidateRect(hWnd, NULL, FALSE);
     return TRUE;
   }
@@ -2957,8 +3303,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       if (--g_App.F5ScanPollsRemaining <= 0 ||
           (!stillWaiting && g_App.UsbCount > 0)) {
-        g_App.F5DiscoveryTimedOut = stillWaiting;
-        if (stillWaiting && noteIsIdentifying) {
+        g_App.F5DiscoveryTimedOut = (stillWaiting && g_App.UsbCount > 0);
+        if (stillWaiting && g_App.UsbCount > 0 && noteIsIdentifying) {
           StringCchCopyW(g_App.F5ActionNote,
                          ARRAYSIZE(g_App.F5ActionNote),
                          L"USB phản hồi quá lâu. Hãy thử rút/cắm lại USB.");
@@ -3008,7 +3354,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           PtInRect(&g_App.F5ToggleRect, pt) ||
           PtInRect(&g_App.F5ManageNavRect, pt))
         bHand = TRUE;
-      for (int i = 0; i < min(g_App.UsbCount, 4); i++) {
+      for (int i = 0; i < g_App.UsbCount; i++) {
         if (PtInRect(&g_App.UsbList[i].OpenBtnRect, pt))
           bHand = TRUE;
       }
@@ -3089,11 +3435,49 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     KillTimer(hWnd, IDT_DLP_F5_POLL);
     RemoveTrayIcon(hWnd);
     g_App.bRunning = FALSE;
+    if (g_hStopEvent != NULL)
+      SetEvent(g_hStopEvent);
+    if (g_PortLockInit) {
+      EnterCriticalSection(&g_PortLock);
+      if (g_App.hPort != INVALID_HANDLE_VALUE)
+        CancelIoEx(g_App.hPort, NULL);
+      LeaveCriticalSection(&g_PortLock);
+    }
+    if (g_App.hThread != NULL) {
+      WaitForSingleObject(g_App.hThread, INFINITE);
+      CloseHandle(g_App.hThread);
+      g_App.hThread = NULL;
+    }
+    {
+      MSG queued;
+      while (PeekMessageW(&queued, hWnd, WM_DLP_NOTIFY_EVENT,
+                          WM_DLP_NOTIFY_EVENT, PM_REMOVE)) {
+        if (queued.lParam != 0)
+          free((void *)queued.lParam);
+      }
+    }
+    g_App.hWnd = NULL;
     PostQuitMessage(0);
     return 0;
   }
 
   return DefWindowProc(hWnd, msg, wParam, lParam);
+}
+
+static HANDLE CreateSingleInstanceMutex(BOOL clientMode, BOOL *alreadyExists) {
+  if (alreadyExists != NULL)
+    *alreadyExists = FALSE;
+  const WCHAR *primaryName = clientMode ? L"Local\\DlpGui_ClientViewer_Mutex"
+                                        : L"Global\\DlpGui_Admin_Mutex";
+  HANDLE hMutex = CreateMutexW(NULL, TRUE, primaryName);
+  DWORD err = GetLastError();
+  if (hMutex == NULL && err == ERROR_ACCESS_DENIED && !clientMode) {
+    hMutex = CreateMutexW(NULL, TRUE, L"Local\\DlpGui_Admin_Mutex");
+    err = GetLastError();
+  }
+  if (alreadyExists != NULL && err == ERROR_ALREADY_EXISTS)
+    *alreadyExists = TRUE;
+  return hMutex;
 }
 
 //
@@ -3121,11 +3505,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
   //
   // SINGLE INSTANCE MUTEX (Tránh trùng lặp khay hệ thống)
   //
-  HANDLE hMutex =
-      CreateMutexW(NULL, TRUE,
-                   g_ClientViewerMode ? L"Global\\DlpGui_ClientViewer_Mutex"
-                                      : L"Global\\DlpGui_Admin_Mutex");
-  if (GetLastError() == ERROR_ALREADY_EXISTS) {
+  BOOL alreadyExists = FALSE;
+  HANDLE hMutex = CreateSingleInstanceMutex(g_ClientViewerMode, &alreadyExists);
+  if (alreadyExists) {
     HWND hExisting =
         FindWindowW(g_ClientViewerMode ? USB_VIEWER_CLASS : CLASS_NAME, NULL);
     if (hExisting) {
@@ -3141,6 +3523,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
   GdiplusStartup(&g_GdiplusToken, &gdiplusStartupInput, NULL);
 
   g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+  InitializeCriticalSection(&g_PortLock);
+  g_PortLockInit = TRUE;
 
   g_App.hPort = INVALID_HANDLE_VALUE;
   g_App.bRunning = TRUE;
@@ -3205,6 +3590,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         (screenHClient - clientH) / 2, clientW, clientH, NULL, NULL, hInstance,
         NULL);
     if (clientWnd == NULL) {
+      if (g_PortLockInit) {
+        DeleteCriticalSection(&g_PortLock);
+        g_PortLockInit = FALSE;
+      }
       if (hMutex) {
         ReleaseMutex(hMutex);
         CloseHandle(hMutex);
@@ -3218,6 +3607,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     while (GetMessageW(&clientMsg, NULL, 0, 0) > 0) {
       TranslateMessage(&clientMsg);
       DispatchMessageW(&clientMsg);
+    }
+    if (g_PortLockInit) {
+      DeleteCriticalSection(&g_PortLock);
+      g_PortLockInit = FALSE;
     }
     if (hMutex) {
       ReleaseMutex(hMutex);
@@ -3243,6 +3636,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
       posX, posY, winW, winH, NULL, NULL, hInstance, NULL);
 
   if (hWnd == NULL) {
+    if (g_PortLockInit) {
+      DeleteCriticalSection(&g_PortLock);
+      g_PortLockInit = FALSE;
+    }
+    if (hMutex) {
+      ReleaseMutex(hMutex);
+      CloseHandle(hMutex);
+    }
     GdiplusShutdown(g_GdiplusToken);
     return 0;
   }
@@ -3250,9 +3651,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
   SendMessage(hWnd, WM_SETICON, ICON_BIG, (LPARAM)wc.hIcon);
   SendMessage(hWnd, WM_SETICON, ICON_SMALL, (LPARAM)wc.hIconSm);
 
-  InitializeCriticalSection(&g_PortLock);
-
   g_App.hWnd = hWnd;
+  g_hStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  g_hReconnectEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
 
   TryConnectDriver();
   RefreshUsbDevices();
@@ -3264,29 +3665,47 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
   UpdateWindow(hWnd);
 
   MSG msg;
-  while (GetMessage(&msg, NULL, 0, 0)) {
+  while (GetMessage(&msg, NULL, 0, 0) > 0) {
     TranslateMessage(&msg);
     DispatchMessage(&msg);
   }
 
   g_App.bRunning = FALSE;
+  if (g_hStopEvent != NULL)
+    SetEvent(g_hStopEvent);
 
-  EnterCriticalSection(&g_PortLock);
-  if (g_App.hPort != INVALID_HANDLE_VALUE) {
-    CloseHandle(g_App.hPort);
-    g_App.hPort = INVALID_HANDLE_VALUE;
+  if (g_PortLockInit) {
+    EnterCriticalSection(&g_PortLock);
+    if (g_App.hPort != INVALID_HANDLE_VALUE)
+      CancelIoEx(g_App.hPort, NULL);
+    LeaveCriticalSection(&g_PortLock);
   }
-  LeaveCriticalSection(&g_PortLock);
 
   if (g_App.hThread != NULL) {
-    WaitForSingleObject(g_App.hThread, 500);
+    WaitForSingleObject(g_App.hThread, INFINITE);
     CloseHandle(g_App.hThread);
     g_App.hThread = NULL;
   }
 
-  DeleteCriticalSection(&g_PortLock);
+  if (g_PortLockInit) {
+    EnterCriticalSection(&g_PortLock);
+    if (g_App.hPort != INVALID_HANDLE_VALUE) {
+      CloseHandle(g_App.hPort);
+      g_App.hPort = INVALID_HANDLE_VALUE;
+    }
+    LeaveCriticalSection(&g_PortLock);
+    DeleteCriticalSection(&g_PortLock);
+    g_PortLockInit = FALSE;
+  }
 
-  RemoveTrayIcon(hWnd);
+  if (g_hStopEvent != NULL) {
+    CloseHandle(g_hStopEvent);
+    g_hStopEvent = NULL;
+  }
+  if (g_hReconnectEvent != NULL) {
+    CloseHandle(g_hReconnectEvent);
+    g_hReconnectEvent = NULL;
+  }
 
   if (hMutex) {
     ReleaseMutex(hMutex);
