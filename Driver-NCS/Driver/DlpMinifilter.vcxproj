@@ -69,7 +69,7 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(ProjectDir)Features\UsbAllowlist;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <!-- Mã nguồn và chú thích tiếng Việt đều được lưu theo UTF-8. -->
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <WarningLevel>Level3</WarningLevel>
@@ -87,7 +87,7 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <PreprocessorDefinitions>_WIN64;_AMD64_;AMD64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)Core;$(ProjectDir)Features\DataLeak;$(ProjectDir)Features\ExecutionControl;$(ProjectDir)Features\UsbAllowlist;$(SolutionDir)Common;$(ProjectDir)..\Common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <!-- Mã nguồn và chú thích tiếng Việt đều được lưu theo UTF-8. -->
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <WarningLevel>Level3</WarningLevel>
@@ -121,6 +121,7 @@
     <ClCompile Include="Features\DataLeak\FileFilter.c" />
     <ClCompile Include="Features\ExecutionControl\ExecutionControl.c" />
     <ClCompile Include="Features\ExecutionControl\ScriptHostGuard.c" />
+    <ClCompile Include="Features\UsbAllowlist\UsbAllowlist.c" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="DlpMinifilter.inf" />

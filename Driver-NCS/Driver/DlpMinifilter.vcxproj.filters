@@ -13,6 +13,9 @@
     <Filter Include="Features\ExecutionControl">
       <UniqueIdentifier>{8E41214B-6785-4CFE-B992-037D68949A16}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Features\UsbAllowlist">
+      <UniqueIdentifier>{A8F51DB5-9347-4E16-856A-F5442C6261F5}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Driver Files">
       <UniqueIdentifier>{8E41214B-6785-4CFE-B992-037D68949A15}</UniqueIdentifier>
     </Filter>
@@ -35,6 +38,9 @@
     </ClCompile>
     <ClCompile Include="Features\ExecutionControl\ScriptHostGuard.c">
       <Filter>Features\ExecutionControl</Filter>
+    </ClCompile>
+    <ClCompile Include="Features\UsbAllowlist\UsbAllowlist.c">
+      <Filter>Features\UsbAllowlist</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

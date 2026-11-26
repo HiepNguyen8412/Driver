@@ -600,7 +600,7 @@ DlpStorageIoctlCompletion(
 
 //
 // Truy vấn BusType của thiết bị lưu trữ thông qua IOCTL_STORAGE_QUERY_PROPERTY
-// Thiết kế an toàn 100% với Timeout 2.0s và hủy IRP chuẩn WDK Scenario 7
+// Timeout 3.0s la thoi diem REQUEST CANCEL; completion co the lau hon.
 //
 NTSTATUS
 DlpQueryStorageBusType(
@@ -664,9 +664,9 @@ DlpQueryStorageBusType(
     NTSTATUS status = IoCallDriver(DiskDeviceObject, irp);
 
     if (status == STATUS_PENDING) {
-        // Chờ với timeout 2.0 giây (2000ms)
+        // Cho toi da 3.0 giay truoc khi REQUEST CANCEL.
         LARGE_INTEGER interval;
-        interval.QuadPart = -20000000LL; // 2 seconds
+        interval.QuadPart = -30000000LL; // 3 seconds
 
         status = KeWaitForSingleObject(&ctx->Event, Executive, KernelMode, FALSE, &interval);
 
@@ -848,11 +848,127 @@ DlpClassifyVolume(
 // Lưu DiskDeviceObject đã được tham chiếu từ I/O-related callback (như DlpPreCreate)
 // TUYỆT ĐỐI không gọi FltGetDiskDeviceObject bên trong generic worker.
 //
+VOID DlpAsyncClassifyWorker(_In_ PFLT_GENERIC_WORKITEM FltWorkItem,
+                             _In_ PVOID FltObject,
+                             _In_opt_ PVOID Context);
+
 typedef struct _DLP_ASYNC_CLASSIFY_CONTEXT {
+    LIST_ENTRY QueueLink;
+    PFLT_INSTANCE Instance;
+    PFLT_GENERIC_WORKITEM WorkItem;
     PFLT_VOLUME Volume;
     PDEVICE_OBJECT DiskDeviceObject;
     PUSB_VOLUME_CONTEXT VolumeContext;
 } DLP_ASYNC_CLASSIFY_CONTEXT, *PDLP_ASYNC_CLASSIFY_CONTEXT;
+
+// Shared dispatcher: hard 4 active / 16 waiting, FIFO, one flight per
+// incarnation (ClassificationPending). Spin lock protects list/counters only.
+static KSPIN_LOCK g_DlpClassifyLock;
+static LIST_ENTRY g_DlpClassifyWaiting;
+static ULONG g_DlpClassifyActive;
+static ULONG g_DlpClassifyQueued;
+static BOOLEAN g_DlpClassifyStopping;
+
+VOID DlpClassificationQueueInitialize(VOID)
+{
+    KeInitializeSpinLock(&g_DlpClassifyLock);
+    InitializeListHead(&g_DlpClassifyWaiting);
+    g_DlpClassifyActive = 0;
+    g_DlpClassifyQueued = 0;
+    g_DlpClassifyStopping = FALSE;
+}
+
+// Called only for jobs that are NOT running in a worker.
+static VOID DlpClassifyDiscardJob(_In_ PDLP_ASYNC_CLASSIFY_CONTEXT Job)
+{
+    if (Job->VolumeContext != NULL) {
+        InterlockedExchange(&Job->VolumeContext->ClassificationPending, 0);
+        InterlockedCompareExchange(&Job->VolumeContext->F5IdentityState, 0, 1);
+        FltReleaseContext(Job->VolumeContext);
+    }
+    if (Job->DiskDeviceObject != NULL) ObDereferenceObject(Job->DiskDeviceObject);
+    if (Job->Volume != NULL) FltObjectDereference(Job->Volume);
+    if (Job->Instance != NULL) FltObjectDereference(Job->Instance);
+    if (Job->WorkItem != NULL) FltFreeGenericWorkItem(Job->WorkItem);
+    ExFreePoolWithTag(Job, DLP_POOL_TAG);
+}
+
+// One active worker ended (or failed submission); hand its slot to FIFO.
+static VOID DlpClassifyFinishSlot(VOID)
+{
+    for (;;) {
+        PDLP_ASYNC_CLASSIFY_CONTEXT next = NULL;
+        KIRQL oldIrql;
+        NTSTATUS status;
+        KeAcquireSpinLock(&g_DlpClassifyLock, &oldIrql);
+        NT_ASSERT(g_DlpClassifyActive != 0);
+        --g_DlpClassifyActive;
+        if (!g_DlpClassifyStopping && !IsListEmpty(&g_DlpClassifyWaiting)) {
+            next = CONTAINING_RECORD(RemoveHeadList(&g_DlpClassifyWaiting),
+                                     DLP_ASYNC_CLASSIFY_CONTEXT, QueueLink);
+            --g_DlpClassifyQueued;
+            ++g_DlpClassifyActive;
+        }
+        KeReleaseSpinLock(&g_DlpClassifyLock, oldIrql);
+
+        if (next == NULL) return;
+        status = FltQueueGenericWorkItem(next->WorkItem, next->Instance,
+                                         DlpAsyncClassifyWorker,
+                                         DelayedWorkQueue, next);
+        if (NT_SUCCESS(status)) return;
+        DlpClassifyDiscardJob(next);
+        // Submission failure consumed the replacement slot; try next FIFO.
+    }
+}
+
+static NTSTATUS DlpClassifyAdmitJob(_In_ PDLP_ASYNC_CLASSIFY_CONTEXT Job)
+{
+    KIRQL oldIrql;
+    BOOLEAN start = FALSE;
+    NTSTATUS status;
+    KeAcquireSpinLock(&g_DlpClassifyLock, &oldIrql);
+    if (g_DlpClassifyStopping) {
+        status = STATUS_DELETE_PENDING;
+    } else if (g_DlpClassifyActive < 4) {
+        ++g_DlpClassifyActive;
+        start = TRUE;
+        status = STATUS_SUCCESS;
+    } else if (g_DlpClassifyQueued < 16) {
+        InsertTailList(&g_DlpClassifyWaiting, &Job->QueueLink);
+        ++g_DlpClassifyQueued;
+        status = STATUS_PENDING; // Enqueued and owned by dispatcher.
+    } else {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeReleaseSpinLock(&g_DlpClassifyLock, oldIrql);
+
+    if (!start) return status;
+    status = FltQueueGenericWorkItem(Job->WorkItem, Job->Instance,
+                                     DlpAsyncClassifyWorker,
+                                     DelayedWorkQueue, Job);
+    if (!NT_SUCCESS(status)) DlpClassifyFinishSlot();
+    return status;
+}
+
+VOID DlpClassificationQueueStop(VOID)
+{
+    LIST_ENTRY abandoned;
+    KIRQL oldIrql;
+    InitializeListHead(&abandoned);
+    KeAcquireSpinLock(&g_DlpClassifyLock, &oldIrql);
+    g_DlpClassifyStopping = TRUE;
+    while (!IsListEmpty(&g_DlpClassifyWaiting)) {
+        PLIST_ENTRY entry = RemoveHeadList(&g_DlpClassifyWaiting);
+        InsertTailList(&abandoned, entry);
+        --g_DlpClassifyQueued;
+    }
+    KeReleaseSpinLock(&g_DlpClassifyLock, oldIrql);
+    while (!IsListEmpty(&abandoned)) {
+        PDLP_ASYNC_CLASSIFY_CONTEXT job = CONTAINING_RECORD(
+            RemoveHeadList(&abandoned), DLP_ASYNC_CLASSIFY_CONTEXT, QueueLink);
+        DlpClassifyDiscardJob(job);
+    }
+}
 
 //
 // Cam kết phân loại loại Volume có kiểm soát Policy Generation (CAS Loop)
@@ -918,7 +1034,44 @@ DlpAsyncClassifyWorker(
     if (asyncCtx != NULL && asyncCtx->DiskDeviceObject != NULL && asyncCtx->VolumeContext != NULL && g_DlpData.FilterHandle != NULL) {
         PUSB_VOLUME_CONTEXT volCtx = asyncCtx->VolumeContext;
         STORAGE_BUS_TYPE busType = BusTypeUnknown;
-        NTSTATUS status = DlpQueryStorageBusType(asyncCtx->DiskDeviceObject, &busType);
+        LONG64 cachedState = InterlockedCompareExchange64(
+            &volCtx->CombinedPolicyState, 0, 0);
+        DLP_VOLUME_TYPE cachedType = DLP_EXTRACT_TYPE(cachedState);
+        NTSTATUS status;
+
+        // When the USBSTOR/UASP stack fast-path has ALREADY identified USB,
+        // do not delay a PnP identity query by a second storage IOCTL (up to
+        // 3 seconds). The same USB evidence is used by the existing F1 path.
+        // Unknown volumes still require the asynchronous BusType query.
+        if (cachedType == DlpVolumeUsb) {
+            busType = BusTypeUsb;
+            status = STATUS_SUCCESS;
+        } else {
+            status = DlpQueryStorageBusType(asyncCtx->DiskDeviceObject, &busType);
+        }
+
+        // F5 discovery is independent of Mode. An F1 classification job may
+        // already be active when the GUI probes a newly mounted drive; reuse
+        // that worker so the identity cannot stay at 'unknown' indefinitely.
+        // Never touch the registry/storage stack in InstanceSetup or PreCreate.
+        LONG f5Origin = InterlockedCompareExchange(&volCtx->F5Origin, 0, 0);
+        if ((f5Origin == DlpF5OriginUnknown ||
+             f5Origin == DlpF5OriginUsb) &&
+            InterlockedCompareExchange(&volCtx->F5IdentityState, 0, 0) <= 1) {
+            LONG64 before = InterlockedCompareExchange64(
+                &volCtx->CombinedPolicyState, 0, 0);
+            DlpF5ClassifyInWorker(volCtx, asyncCtx->DiskDeviceObject,
+                                  NT_SUCCESS(status) ? busType : BusTypeUnknown,
+                                  DLP_EXTRACT_TYPE(before));
+            if (InterlockedCompareExchange(&volCtx->F5Origin, 0, 0) ==
+                    DlpF5OriginUsb &&
+                InterlockedCompareExchange(&volCtx->F5IdentityState, 0, 0) == 0) {
+                LONG attempts = InterlockedIncrement(&volCtx->ClassificationRetries);
+                if (attempts >= 3) {
+                    InterlockedExchange(&volCtx->F5IdentityState, 3);
+                }
+            }
+        }
 
         if (NT_SUCCESS(status) && busType != BusTypeUnknown) {
 
@@ -927,7 +1080,7 @@ DlpAsyncClassifyWorker(
             LONG generation = InterlockedCompareExchange(&g_DlpData.PolicyGeneration, 0, 0);
             BOOLEAN masterEnabled = (InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0) != 0);
 
-            // Mọi BusType phần cứng không phải USB đều là Internal
+            // F1/F2 giu logic cu; F5 co OriginState rieng de khong tin VHD.
             DLP_VOLUME_TYPE newType = (busType == BusTypeUsb) ? DlpVolumeUsb : DlpVolumeInternal;
 
             DlpCommitClassifiedTypeLocked(volCtx, newType, generation, masterEnabled);
@@ -943,7 +1096,11 @@ DlpAsyncClassifyWorker(
                 (newType == DlpVolumeUsb && masterEnabled) ? 1 : 0);
         } else {
             // Tăng bộ đếm retry nếu không phân loại được (tối đa 3 lần)
-            InterlockedIncrement(&volCtx->ClassificationRetries);
+            LONG attempts = InterlockedIncrement(&volCtx->ClassificationRetries);
+            if (attempts >= 3 &&
+                InterlockedCompareExchange(&volCtx->F5IdentityState, 0, 0) == 0) {
+                InterlockedExchange(&volCtx->F5IdentityState, 3);
+            }
             DbgPrint("[DLP] ASYNC WORKER: Volume %ws khong xac minh duoc BusType (status=0x%08X, retries=%d)\n",
                 volCtx->VolumeName, status, volCtx->ClassificationRetries);
         }
@@ -968,10 +1125,16 @@ DlpAsyncClassifyWorker(
             asyncCtx->Volume = NULL;
         }
 
+        if (asyncCtx->Instance != NULL) {
+            FltObjectDereference(asyncCtx->Instance);
+            asyncCtx->Instance = NULL;
+        }
+
         ExFreePoolWithTag(asyncCtx, DLP_POOL_TAG);
     }
 
     FltFreeGenericWorkItem(FltWorkItem);
+    DlpClassifyFinishSlot();
 }
 
 //
@@ -985,7 +1148,15 @@ DlpQueueClassificationWorkerIfUnknown(
 )
 {
     LONG64 currentState = InterlockedCompareExchange64(&VolCtx->CombinedPolicyState, 0, 0);
-    if (DLP_EXTRACT_TYPE(currentState) != DlpVolumeUnknown) {
+    // Discovery is independent of enforcement: classify a new in-scope
+    // volume even when F5 mode is Disabled. Never change the F5 mode here.
+    BOOLEAN needsF5 =
+        (InterlockedCompareExchange(&VolCtx->F5Origin, 0, 0) ==
+             DlpF5OriginUnknown ||
+         InterlockedCompareExchange(&VolCtx->F5Origin, 0, 0) ==
+             DlpF5OriginUsb) &&
+        InterlockedCompareExchange(&VolCtx->F5IdentityState, 0, 0) == 0;
+    if (DLP_EXTRACT_TYPE(currentState) != DlpVolumeUnknown && !needsF5) {
         return;
     }
 
@@ -998,12 +1169,19 @@ DlpQueueClassificationWorkerIfUnknown(
     if (InterlockedCompareExchange(&VolCtx->ClassificationPending, 1, 0) != 0) {
         return;
     }
+    if (needsF5 &&
+        InterlockedCompareExchange(&VolCtx->F5IdentityState, 1, 0) != 0) {
+        // F5 already resolved or another worker owns the identity.
+        InterlockedExchange(&VolCtx->ClassificationPending, 0);
+        return;
+    }
 
     PDEVICE_OBJECT diskDev = NULL;
     NTSTATUS status = FltGetDiskDeviceObject(FltObjects->Volume, &diskDev);
     if (!NT_SUCCESS(status) || diskDev == NULL) {
         InterlockedIncrement(&VolCtx->ClassificationRetries);
         InterlockedExchange(&VolCtx->ClassificationPending, 0);
+        InterlockedCompareExchange(&VolCtx->F5IdentityState, 0, 1);
         return;
     }
 
@@ -1017,18 +1195,24 @@ DlpQueueClassificationWorkerIfUnknown(
     if (asyncCtx == NULL) {
         ObDereferenceObject(diskDev);
         InterlockedExchange(&VolCtx->ClassificationPending, 0);
+        InterlockedCompareExchange(&VolCtx->F5IdentityState, 0, 1);
         return;
     }
+
+    RtlZeroMemory(asyncCtx, sizeof(*asyncCtx));
 
     PFLT_GENERIC_WORKITEM workItem = FltAllocateGenericWorkItem();
     if (workItem == NULL) {
         ObDereferenceObject(diskDev);
         ExFreePoolWithTag(asyncCtx, DLP_POOL_TAG);
         InterlockedExchange(&VolCtx->ClassificationPending, 0);
+        InterlockedCompareExchange(&VolCtx->F5IdentityState, 0, 1);
         return;
     }
 
     asyncCtx->Volume = FltObjects->Volume;
+    asyncCtx->Instance = FltObjects->Instance;
+    asyncCtx->WorkItem = workItem;
     asyncCtx->DiskDeviceObject = diskDev; // Giữ tham chiếu từ FltGetDiskDeviceObject
     asyncCtx->VolumeContext = VolCtx;
 
@@ -1038,25 +1222,26 @@ DlpQueueClassificationWorkerIfUnknown(
         FltFreeGenericWorkItem(workItem);
         ExFreePoolWithTag(asyncCtx, DLP_POOL_TAG);
         InterlockedExchange(&VolCtx->ClassificationPending, 0);
+        InterlockedCompareExchange(&VolCtx->F5IdentityState, 0, 1);
         return;
     }
     FltReferenceContext(VolCtx); // Giữ tham chiếu Context đảm bảo an toàn nếu unmount/teardown xảy ra
 
-    status = FltQueueGenericWorkItem(
-        workItem,
-        FltObjects->Instance,
-        DlpAsyncClassifyWorker,
-        DelayedWorkQueue,
-        asyncCtx
-    );
+    status = FltObjectReference(asyncCtx->Instance);
+    if (!NT_SUCCESS(status)) {
+        // Instance was not referenced; do not dereference in discard.
+        asyncCtx->Instance = NULL;
+        DlpClassifyDiscardJob(asyncCtx);
+        return;
+    }
+
+    status = DlpClassifyAdmitJob(asyncCtx);
+    if (status == STATUS_PENDING) {
+        return; // Dispatcher owns all references until dispatch or stop.
+    }
 
     if (!NT_SUCCESS(status)) {
-        FltReleaseContext(VolCtx);
-        FltObjectDereference(asyncCtx->Volume);
-        ObDereferenceObject(asyncCtx->DiskDeviceObject);
-        FltFreeGenericWorkItem(workItem);
-        ExFreePoolWithTag(asyncCtx, DLP_POOL_TAG);
-        InterlockedExchange(&VolCtx->ClassificationPending, 0);
+        DlpClassifyDiscardJob(asyncCtx);
     }
 }
 
@@ -1180,6 +1365,9 @@ DlpInstanceSetup(
     volContext->ClassificationPending = 0;
     volContext->ClassificationRetries = 0;
     volContext->BusType = 0;
+    volContext->F5Origin = (volType == DlpVolumeInternal)
+        ? DlpF5OriginOutOfScope : DlpF5OriginUnknown;
+    volContext->F5IdentityState = 0;
     volContext->PreCreateCalls = 0;
     volContext->PreWriteCalls = 0;
     volContext->DeniedWrites = 0;

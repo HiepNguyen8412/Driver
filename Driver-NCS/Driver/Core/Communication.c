@@ -236,7 +236,43 @@ DlpPortMessageNotify(_In_opt_ PVOID PortCookie,
   }
   *ReturnOutputBufferLength = 0;
 
-  if (InputBuffer == NULL || InputBufferSize < sizeof(DLP_COMMAND_MSG)) {
+  if (InputBuffer == NULL || InputBufferSize < sizeof(DLP_COMMAND_TYPE)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  // F5 ABI v1: giao thuc rieng, khong sua DLP_COMMAND_MSG / DLP_COMMAND_REPLY
+  // cua V3.3. Buffer tu UserMode phai duoc copy trong SEH truoc khi su dung.
+  DLP_COMMAND_TYPE incomingType = (DLP_COMMAND_TYPE)0;
+  __try {
+    RtlCopyMemory(&incomingType, InputBuffer, sizeof(incomingType));
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return GetExceptionCode();
+  }
+  if (incomingType >= DlpCmdF5Query &&
+      incomingType <= DlpCmdF5RetryVolume) {
+    DLP_F5_COMMAND f5Command = {0};
+    DLP_F5_REPLY f5Reply = {0};
+    if (InputBufferSize != sizeof(f5Command) || OutputBuffer == NULL ||
+        OutputBufferSize < sizeof(f5Reply)) {
+      return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    __try {
+      RtlCopyMemory(&f5Command, InputBuffer, sizeof(f5Command));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return GetExceptionCode();
+    }
+    f5Command.VolumeDeviceName[63] = L'\0';
+    (VOID)DlpF5HandleCommand(&f5Command, &f5Reply);
+    __try {
+      RtlCopyMemory(OutputBuffer, &f5Reply, sizeof(f5Reply));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return GetExceptionCode();
+    }
+    *ReturnOutputBufferLength = sizeof(f5Reply);
+    return STATUS_SUCCESS; // NTSTATUS tinh nang nam trong Reply.Status.
+  }
+
+  if (InputBufferSize < sizeof(DLP_COMMAND_MSG)) {
     return STATUS_INVALID_PARAMETER;
   }
 

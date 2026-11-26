@@ -75,6 +75,10 @@
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <AdditionalDependencies>fltlib.lib;dwmapi.lib;comctl32.lib;gdiplus.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(SolutionDir)tools\ReleaseOutputInstallDriver.bat" "$(OutDir)InstallDriver.bat"</Command>
+      <Message>Refresh Release installer wrapper to current F5 VM source</Message>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />

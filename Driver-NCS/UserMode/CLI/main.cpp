@@ -348,6 +348,87 @@ void SetExecutionPolicy(BOOL enable, BOOL strictMode) {
   }
 }
 
+// F5: giao thuc rieng de giu binary compatibility voi GUI/CLI V3.3.
+// Ban prototype nay KHONG persist policy qua reboot.
+static bool SendF5Command(DLP_F5_COMMAND &cmd) {
+  cmd.Version = DLP_F5_PROTOCOL_VERSION;
+  DLP_F5_REPLY reply = {};
+  DWORD returned = 0;
+  HRESULT hr = FilterSendMessage(g_hPort, &cmd, sizeof(cmd), &reply,
+                                 sizeof(reply), &returned);
+  if (FAILED(hr) || returned != sizeof(reply) || reply.Status != 0) {
+    std::cerr << "[-] Feature 5 command failed: HRESULT=0x" << std::hex
+              << static_cast<unsigned long>(hr) << " NTSTATUS=0x"
+              << static_cast<unsigned long>(reply.Status) << std::dec << "\n";
+    return false;
+  }
+  const char *mode = (reply.Mode == DlpF5Enforce) ? "ENFORCE" :
+                     (reply.Mode == DlpF5Audit) ? "AUDIT" : "DISABLED";
+  std::cout << "F5 mode=" << mode << " generation=" << reply.Generation
+            << " approved=" << reply.ApprovalCount << "\n";
+  std::cout << "F5 audit decisions=" << reply.AuditDecisions
+            << " denied decisions=" << reply.DeniedDecisions
+            << " (callback counts, not durable event log)\n";
+  if (cmd.Command == DlpCmdF5InspectVolume) {
+    std::cout << "Volume origin=" << reply.Origin
+              << " identity-state=" << reply.IdentityState
+              << " approved=" << (reply.Approved ? "YES" : "NO") << "\n";
+    if (reply.IdentityState == 2) {
+      std::cout << "PnP identity: " << WideToUtf8(reply.Identity) << "\n";
+    } else {
+      std::cout << "Identity not available: access a file to start "
+                   "asynchronous classification, then retry.\n";
+    }
+  }
+  return true;
+}
+
+static bool RunF5Cli(int argc, char *argv[]) {
+  DLP_F5_COMMAND cmd = {};
+  if (argc >= 3 && _stricmp(argv[2], "status") == 0) {
+    cmd.Command = DlpCmdF5Query;
+  } else if (argc >= 4 && _stricmp(argv[2], "inspect") == 0) {
+    WCHAR driveName[3] = {static_cast<WCHAR>(toupper(argv[3][0])), L':', 0};
+    WCHAR target[128] = {};
+    if (argv[3][0] == '\0' || QueryDosDeviceW(driveName, target, 128) == 0 ||
+        wcslen(target) >= _countof(cmd.VolumeDeviceName)) {
+      std::cerr << "[-] Invalid drive or unresolved volume.\n";
+      return false;
+    }
+    wcscpy_s(cmd.VolumeDeviceName, _countof(cmd.VolumeDeviceName), target);
+    cmd.Command = DlpCmdF5InspectVolume;
+  } else if (argc >= 4 &&
+             (_stricmp(argv[2], "approve") == 0 ||
+              _stricmp(argv[2], "revoke") == 0)) {
+    const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                            argv[3], -1, NULL, 0);
+    if (required <= 0 || required > DLP_F5_ID_CHARS ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, argv[3], -1,
+                            cmd.Identity, DLP_F5_ID_CHARS) == 0) {
+      std::cerr << "[-] Identity too long or not valid UTF-8.\n";
+      return false;
+    }
+    cmd.Command = (_stricmp(argv[2], "approve") == 0)
+                      ? DlpCmdF5Approve : DlpCmdF5Revoke;
+  } else if (argc >= 4 && _stricmp(argv[2], "mode") == 0) {
+    cmd.Command = DlpCmdF5SetMode;
+    if (_stricmp(argv[3], "disabled") == 0) cmd.Mode = DlpF5Disabled;
+    else if (_stricmp(argv[3], "audit") == 0) cmd.Mode = DlpF5Audit;
+    else if (_stricmp(argv[3], "enforce") == 0 && argc >= 5 &&
+             _stricmp(argv[4], "--vm") == 0) cmd.Mode = DlpF5Enforce;
+    else {
+      std::cerr << "[-] Only use 'enforce --vm' inside an isolated VM.\n";
+      return false;
+    }
+  } else {
+    std::cout << "Usage: DlpCli.exe f5 [status | inspect E: | "
+                 "approve <PnP-ID> | revoke <PnP-ID> | "
+                 "mode disabled|audit|enforce --vm]\n";
+    return false;
+  }
+  return SendF5Command(cmd);
+}
+
 int main(int argc, char *argv[]) {
   SetConsoleOutputCP(CP_UTF8);
   std::cout << "=======================================================\n";
@@ -380,7 +461,11 @@ int main(int argc, char *argv[]) {
   // DlpCli.exe set 2 (Protection OFF)
   // DlpCli.exe on / DlpCli.exe off
   if (argc >= 2) {
-    if (_stricmp(argv[1], "querystatus") == 0 ||
+    if (_stricmp(argv[1], "f5") == 0) {
+      const bool succeeded = RunF5Cli(argc, argv);
+      CloseHandle(g_hPort);
+      return succeeded ? 0 : 1;
+    } else if (_stricmp(argv[1], "querystatus") == 0 ||
         _stricmp(argv[1], "status") == 0) {
       std::string targetDrive = (argc >= 3) ? argv[2] : "E:";
       PrintVolumeStatus(targetDrive);

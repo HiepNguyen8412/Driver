@@ -37,7 +37,7 @@ typedef enum _DLP_VOLUME_TYPE {
 
 //
 // Cờ trạng thái kết hợp (Combined State) để đảm bảo Snapshot nguyên tử tuyệt
-// đối (Zero Race Condition)
+// đối trong khuôn khổ snapshot F1 (không phải bảo đảm không có mọi race I/O)
 //
 #define DLP_VOL_TYPE_MASK 0x0000FFFF
 #define DLP_VOL_PROT_ENABLED 0x00010000
@@ -86,6 +86,11 @@ typedef struct _USB_VOLUME_CONTEXT {
   volatile LONG ClassificationRetries; // Số lần thử IOCTL thất bại (giới hạn
                                        // tối đa 3 lần để tránh lặp vô hạn)
   volatile ULONG BusType; // STORAGE_BUS_TYPE (BusTypeUsb = 7, etc.)
+  // Feature 5: origin/identity gắn với incarnation (volume context) này.
+  // Identity được ghi một lần trong worker, công bố bằng InterlockedExchange.
+  volatile LONG F5Origin;
+  volatile LONG F5IdentityState;
+  WCHAR F5Identity[DLP_F5_ID_CHARS];
 } USB_VOLUME_CONTEXT, *PUSB_VOLUME_CONTEXT;
 
 #define USB_VOLUME_CONTEXT_SIZE sizeof(USB_VOLUME_CONTEXT)
@@ -142,6 +147,16 @@ typedef struct _DLP_GLOBAL_DATA {
   // đối ổ hệ thống
   WCHAR SystemVolumeName[64];
   BOOLEAN SystemVolumeVerified;
+
+  // Snapshot F5 có kích thước cố định; không cấp phát/giải phóng khi PreOp đọc.
+  // Mọi thao tác trên Approvals phải giữ F5PolicyLock.
+  KSPIN_LOCK F5PolicyLock;
+  volatile LONG F5Mode;
+  volatile LONG F5AuditDecisions;
+  volatile LONG F5DeniedDecisions;
+  ULONG F5Generation;
+  ULONG F5ApprovalCount;
+  WCHAR F5Approvals[DLP_F5_MAX_APPROVALS][DLP_F5_ID_CHARS];
 } DLP_GLOBAL_DATA, *PDLP_GLOBAL_DATA;
 
 extern DLP_GLOBAL_DATA g_DlpData;
@@ -210,6 +225,27 @@ FLT_PREOP_CALLBACK_STATUS
 DlpPreWrite(_Inout_ PFLT_CALLBACK_DATA Data,
             _In_ PCFLT_RELATED_OBJECTS FltObjects,
             _Flt_CompletionContext_Outptr_ PVOID *CompletionContext);
+
+FLT_PREOP_CALLBACK_STATUS
+DlpPreRead(_Inout_ PFLT_CALLBACK_DATA Data,
+           _In_ PCFLT_RELATED_OBJECTS FltObjects,
+           _Flt_CompletionContext_Outptr_ PVOID *CompletionContext);
+
+// F5: nhận diện và kiểm soát độc lập với trạng thái F1/F2.
+VOID DlpF5Initialize(VOID);
+VOID DlpF5LoadPersistentPolicy(_In_ PUNICODE_STRING ServicePath);
+VOID DlpClassificationQueueInitialize(VOID);
+VOID DlpClassificationQueueStop(VOID);
+BOOLEAN DlpF5IsEnabled(VOID);
+VOID DlpF5ClassifyInWorker(_Inout_ PUSB_VOLUME_CONTEXT Ctx,
+                           _In_ PDEVICE_OBJECT DiskDeviceObject,
+                           _In_ STORAGE_BUS_TYPE BusType,
+                           _In_ DLP_VOLUME_TYPE ExistingType);
+BOOLEAN DlpF5ShouldDeny(_In_ PFLT_CALLBACK_DATA Data,
+                         _In_ PCFLT_RELATED_OBJECTS FltObjects);
+BOOLEAN DlpF5ShouldVetoBypass(_In_ PCFLT_RELATED_OBJECTS FltObjects);
+NTSTATUS DlpF5HandleCommand(_In_ const DLP_F5_COMMAND *Command,
+                            _Out_ DLP_F5_REPLY *Reply);
 
 FLT_PREOP_CALLBACK_STATUS
 DlpPreMetadataMutation(_Inout_ PFLT_CALLBACK_DATA Data,

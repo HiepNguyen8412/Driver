@@ -22,6 +22,12 @@ CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
         NULL
     },
     {
+        IRP_MJ_READ,
+        0,
+        DlpPreRead,
+        NULL
+    },
+    {
         IRP_MJ_SET_INFORMATION,
         0,
         DlpPreSetInformation,
@@ -100,7 +106,7 @@ CONST FLT_REGISTRATION FilterRegistration = {
 //
 // Xác định tên Volume hệ thống (\SystemRoot, thường là C:) bằng cách mở thư mục \SystemRoot
 // để Kernel tự phân giải mọi lớp symlink (\SystemRoot -> \Device\BootDevice\WINDOWS -> \Device\HarddiskVolumeX)
-// Đảm bảo nhận diện 100% ổ hệ thống khớp RealDeviceName trên mọi môi trường (Physical, VM, Cloud)
+// Loai tru volume chua SystemRoot khoi F5. Day KHONG phai chung cu bus SATA/NVMe.
 //
 NTSTATUS
 DlpInitSystemVolumeInfo(VOID)
@@ -209,7 +215,7 @@ DlpInitSystemVolumeInfo(VOID)
     ObDereferenceObject(fileObj);
 
     if (g_DlpData.SystemVolumeVerified) {
-        DbgPrint("[DLP] Phat hien System Volume thanh cong: %ws (Xac minh o he thong 100%% noi bo)\n",
+        DbgPrint("[DLP] Phat hien SystemRoot Volume: %ws (F5 out-of-scope; physical origin unverified)\n",
             g_DlpData.SystemVolumeName);
         return STATUS_SUCCESS;
     }
@@ -227,8 +233,6 @@ DriverEntry(
     _In_ PUNICODE_STRING RegistryPath
 )
 {
-    UNREFERENCED_PARAMETER(RegistryPath);
-
     NTSTATUS status;
     PSECURITY_DESCRIPTOR secDesc = NULL;
     OBJECT_ATTRIBUTES objAttr;
@@ -251,6 +255,8 @@ DriverEntry(
     KeInitializeSpinLock(&g_DlpData.ClientPortLock);
     ExInitializeFastMutex(&g_DlpData.VolumeListLock);
     KeInitializeMutex(&g_DlpData.PolicyMutex, 0);
+    DlpF5Initialize(); // OFF by default; F1/F2 retain V3.3 behavior.
+    DlpClassificationQueueInitialize();
 
     //
     // 1. Đăng ký Minifilter với Filter Manager
@@ -269,6 +275,10 @@ DriverEntry(
     // Xác định chính xác tên Volume hệ thống (\SystemRoot -> \Device\HarddiskVolumeX)
     // Phải hoàn tất trước FltStartFiltering() để DlpInstanceSetup nhận diện ngay ổ C:
     DlpInitSystemVolumeInfo();
+
+    // F5 v0.6: restore validated persistent whitelist BEFORE starting I/O.
+    // If corrupt/missing, keep F5 Disabled; never block boot from registry.
+    DlpF5LoadPersistentPolicy(RegistryPath);
 
     //
     // 2. Thiết lập Communication Port để giao tiếp User-Mode Service/GUI
@@ -318,6 +328,7 @@ DriverEntry(
         FltCloseCommunicationPort(g_DlpData.ServerPort);
         g_DlpData.ServerPort = NULL;
         DlpCloseAllClientPorts();
+        DlpClassificationQueueStop();
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;
         return status;
@@ -340,6 +351,8 @@ DriverEntry(
             g_DlpData.ServerPort = NULL;
         }
         DlpCloseAllClientPorts();
+
+        DlpClassificationQueueStop();
 
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;
@@ -400,6 +413,7 @@ DlpFilterUnload(
     DlpCloseAllClientPorts();
 
     // 3. Hủy đăng ký Filter khỏi Filter Manager (chờ mọi Generic Work Item hoàn tất)
+    DlpClassificationQueueStop(); // Drop waiting references before unregister.
     if (g_DlpData.FilterHandle != NULL) {
         FltUnregisterFilter(g_DlpData.FilterHandle);
         g_DlpData.FilterHandle = NULL;

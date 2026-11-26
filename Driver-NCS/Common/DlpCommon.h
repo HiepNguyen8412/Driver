@@ -55,9 +55,58 @@ typedef enum _DLP_COMMAND_TYPE {
       6, // Feature 2: Bật/Tắt chính sách chặn thực thi USB
   DlpCmdQueryExecutionPolicy =
       7, // Feature 2: Truy vấn trạng thái chính sách chặn thực thi USB
-  DlpCmdQueryGlobalPolicy = 8 // Feature 1: chỉ đọc trạng thái Kernel, không tự
-                              // bật lại khi GUI kết nối
+  DlpCmdQueryGlobalPolicy = 8, // Feature 1: chỉ đọc trạng thái Kernel
+  DlpCmdF5Query = 9,
+  DlpCmdF5Approve = 10,
+  DlpCmdF5Revoke = 11,
+  DlpCmdF5SetMode = 12,
+  DlpCmdF5InspectVolume = 13,
+  // Explicit admin retry for a volume whose asynchronous identification failed.
+  // This command never approves a device or changes the F5 mode.
+  DlpCmdF5RetryVolume = 14
 } DLP_COMMAND_TYPE;
+
+// F5 dùng giao thức riêng, không thay đổi kích thước ABI V3.3.
+#define DLP_F5_PROTOCOL_VERSION 1
+#define DLP_F5_MAX_APPROVALS 16
+#define DLP_F5_ID_CHARS 128
+
+typedef enum _DLP_F5_MODE {
+  DlpF5Disabled = 0,
+  DlpF5Audit = 1,
+  DlpF5Enforce = 2
+} DLP_F5_MODE;
+
+typedef enum _DLP_F5_ORIGIN {
+  DlpF5OriginUnknown = 0,
+  DlpF5OriginOutOfScope = 1,
+  DlpF5OriginVerifiedInternal = 2,
+  DlpF5OriginUsb = 3
+} DLP_F5_ORIGIN;
+
+typedef struct _DLP_F5_COMMAND {
+  DLP_COMMAND_TYPE Command;
+  ULONG Version;
+  ULONG ExpectedGeneration; // 0 = không kiểm tra; nonzero = optimistic CAS
+  ULONG Mode;
+  WCHAR Identity[DLP_F5_ID_CHARS];
+  WCHAR VolumeDeviceName[64];
+} DLP_F5_COMMAND;
+
+typedef struct _DLP_F5_REPLY {
+  NTSTATUS Status;
+  ULONG Version;
+  ULONG Mode;
+  ULONG Generation;
+  ULONG ApprovalCount;
+  ULONG Origin;
+  ULONG IdentityState; // 0=unknown, 1=in-flight, 2=valid, 3=unavailable
+  BOOLEAN Approved;
+  UCHAR Reserved[3];
+  LONG AuditDecisions; // callback counts, not a durable audit trail
+  LONG DeniedDecisions;
+  WCHAR Identity[DLP_F5_ID_CHARS];
+} DLP_F5_REPLY;
 
 //
 // Thông tin trạng thái và bộ đếm vi mô của Volume trong Kernel
@@ -153,5 +202,9 @@ C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY_V1) == 12);
 C_ASSERT(sizeof(DLP_EXECUTION_POLICY_REPLY) == 16);
 C_ASSERT(FIELD_OFFSET(DLP_EXECUTION_POLICY_REPLY, DeniedProcessCount) == 8);
 C_ASSERT(FIELD_OFFSET(DLP_EXECUTION_POLICY_REPLY, DeniedScriptCount) == 12);
+C_ASSERT(sizeof(DLP_F5_COMMAND) == 400);
+C_ASSERT(sizeof(DLP_F5_REPLY) == 296);
+C_ASSERT(FIELD_OFFSET(DLP_F5_COMMAND, Identity) == 16);
+C_ASSERT(FIELD_OFFSET(DLP_F5_REPLY, Identity) == 40);
 
 #endif // _DLP_COMMON_H_

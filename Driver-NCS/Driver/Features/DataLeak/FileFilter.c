@@ -98,6 +98,18 @@ DlpRequestsWriteAccess(_In_ ACCESS_MASK DesiredAccess)
     return (DesiredAccess & writeMask) != 0;
 }
 
+static FLT_PREOP_CALLBACK_STATUS
+DlpF5CompleteDenied(_Inout_ PFLT_CALLBACK_DATA Data)
+{
+    if (FLT_IS_FASTIO_OPERATION(Data)) {
+        // Fast I/O phai quay ve IRP path truoc khi hoan tat ACCESS_DENIED.
+        return FLT_PREOP_DISALLOW_FASTIO;
+    }
+    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+    Data->IoStatus.Information = 0;
+    return FLT_PREOP_COMPLETE;
+}
+
 FLT_PREOP_CALLBACK_STATUS
 DlpPreCreate(
     _Inout_ PFLT_CALLBACK_DATA Data,
@@ -132,13 +144,18 @@ DlpPreCreate(
                     BOOLEAN masterEnabled = (InterlockedCompareExchange(&g_DlpData.EnableDlpBlocking, 0, 0) != 0);
                     DlpCommitClassifiedTypeLocked(volCtx, fastType, currentGen, masterEnabled);
                     KeReleaseMutex(&g_DlpData.PolicyMutex, FALSE);
-                } else {
-                    // Chuyển toàn bộ việc truy vấn storage ra worker bất đồng bộ ngoài đường I/O
-                    DlpQueueClassificationWorkerIfUnknown(FltObjects, volCtx);
                 }
             }
+            // Tu dong phan loai F5 ngay lan I/O dau tien, ke ca F5 Disabled.
+            // Work item chi truy van PnP/Storage o system thread; khong doi
+            // IOCTL hay thay doi che do F5 trong PreCreate.
+            DlpQueueClassificationWorkerIfUnknown(FltObjects, volCtx);
             FltReleaseContext(volCtx);
         }
+    }
+
+    if (DlpF5ShouldDeny(Data, FltObjects)) {
+        return DlpF5CompleteDenied(Data);
     }
 
     //
@@ -194,6 +211,9 @@ DlpPreSetInformation(
     _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
 {
     *CompletionContext = NULL;
+    if (DlpF5ShouldDeny(Data, FltObjects)) {
+        return DlpF5CompleteDenied(Data);
+    }
     if (!DlpPolicyApplies(FltObjects)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -220,6 +240,9 @@ DlpPreWrite(
     _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
 {
     *CompletionContext = NULL;
+    if (DlpF5ShouldDeny(Data, FltObjects)) {
+        return DlpF5CompleteDenied(Data);
+    }
     if (!DlpPolicyApplies(FltObjects)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -241,12 +264,27 @@ DlpPreWrite(
 }
 
 FLT_PREOP_CALLBACK_STATUS
+DlpPreRead(_Inout_ PFLT_CALLBACK_DATA Data,
+           _In_ PCFLT_RELATED_OBJECTS FltObjects,
+           _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    *CompletionContext = NULL;
+    if (DlpF5ShouldDeny(Data, FltObjects)) {
+        return DlpF5CompleteDenied(Data);
+    }
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
+FLT_PREOP_CALLBACK_STATUS
 DlpPreMetadataMutation(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
     _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
 {
     *CompletionContext = NULL;
+    if (DlpF5ShouldDeny(Data, FltObjects)) {
+        return DlpF5CompleteDenied(Data);
+    }
     if (!DlpPolicyApplies(FltObjects)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -265,6 +303,30 @@ DlpPreFileSystemControl(
 {
     ULONG fsctl;
     *CompletionContext = NULL;
+
+    if (Data->Iopb->MinorFunction == IRP_MN_USER_FS_REQUEST ||
+        Data->Iopb->MinorFunction == IRP_MN_KERNEL_CALL) {
+        fsctl = Data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
+#ifdef FSCTL_MANAGE_BYPASS_IO
+        if (fsctl == FSCTL_MANAGE_BYPASS_IO &&
+            DlpF5ShouldVetoBypass(FltObjects)) {
+            UNICODE_STRING reason = RTL_CONSTANT_STRING(
+                L"Driver-NCS F5: volume may require USB allowlist checks");
+            NTSTATUS veto = FltVetoBypassIo(Data, FltObjects,
+                                            STATUS_NOT_SUPPORTED, &reason);
+            if (veto != STATUS_NOT_SUPPORTED) {
+                // As documented by WDK: successful veto completes FSCTL
+                // with STATUS_SUCCESS; other errors are propagated.
+                Data->IoStatus.Status = veto;
+                return FLT_PREOP_COMPLETE;
+            }
+        }
+#endif
+    }
+
+    if (DlpF5ShouldDeny(Data, FltObjects)) {
+        return DlpF5CompleteDenied(Data);
+    }
 
     if (!DlpPolicyApplies(FltObjects)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;

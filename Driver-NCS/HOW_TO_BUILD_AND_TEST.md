@@ -1,4 +1,10 @@
-# HƯỚNG DẪN KIỂM THỬ USB DLP MINIFILTER (SIÊU DỄ HIỂU & NHANH GỌN)
+# HƯỚNG DẪN KIỂM THỬ USB DLP MINIFILTER (TÀI LIỆU V3.3 LỊCH SỬ)
+
+> **CẬP NHẬT F5 VM Release v1.0:** Quy trình copy riêng
+> `x64\Release\DlpMinifilter\` ở bên dưới là của bản cũ, **không áp dụng**
+> cho prototype F5. Để tránh chạy nhầm installer cũ hoặc binary F5 không đồng
+> bộ, hãy làm theo [docs/F5_VM_RELEASE_V1.0.md](docs/F5_VM_RELEASE_V1.0.md)
+> từ cây source đầy đủ trên VM có snapshot.
 
 * **2 Chế độ bảo vệ linh hoạt tầng Kernel (Tùy chọn trực tiếp trên GUI & CLI):**
   1. **Chế độ 1: Khóa mở file hoàn toàn (Total Lockdown):** Cho phép vào USB xem và duyệt cây thư mục, nhưng **chặn tuyệt đối mở file** (Notepad, Word, VS Code, script, code...). Mọi cố gắng mở file đều bị chặn với mã lỗi `STATUS_ACCESS_DENIED (0xC0000022)`.
