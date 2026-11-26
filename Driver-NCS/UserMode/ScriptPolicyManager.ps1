@@ -156,8 +156,8 @@ switch ($Action) {
             $scriptRules = $effectivePolicy.RuleCollections | Where-Object { $_.RuleCollectionType -eq 'Script' } | Select-Object -First 1
             $msiRules = $effectivePolicy.RuleCollections | Where-Object { $_.RuleCollectionType -eq 'Msi' } | Select-Object -First 1
 
-            $hotScriptRule = @($scriptRules | Where-Object { $_.PathConditions | Where-Object { $_.Path -eq '%HOT%\*' } })
-            $hotMsiRule = @($msiRules | Where-Object { $_.PathConditions | Where-Object { $_.Path -eq '%HOT%\*' } })
+            $hotScriptRule = @($scriptRules | Where-Object { $_.PathConditions | Where-Object { $_.Path.ToString() -eq '%HOT%\*' } })
+            $hotMsiRule = @($msiRules | Where-Object { $_.PathConditions | Where-Object { $_.Path.ToString() -eq '%HOT%\*' } })
 
             Write-Host ("Chinh sach Script Enforcement  : " + $(if ($scriptRules) { $scriptRules.EnforcementMode } else { "NotConfigured" }))
             Write-Host ("Quy tac chan Script %HOT%      : " + $(if ($hotScriptRule.Count -gt 0) { "DA CAU HINH (" + (($hotScriptRule | ForEach-Object { $_.Action }) -join ', ') + ")" } else { "Chua co" }))
@@ -309,7 +309,7 @@ switch ($Action) {
             $scriptRules = $effectivePolicy.RuleCollections | Where-Object { $_.RuleCollectionType -eq 'Script' } | Select-Object -First 1
             if ($scriptRules) {
                 $statusObj.EnforcementMode = $scriptRules.EnforcementMode.ToString()
-                $hot = @($scriptRules | Where-Object { $_.PathConditions | Where-Object { $_.Path -eq '%HOT%\*' } })
+                $hot = @($scriptRules | Where-Object { $_.PathConditions | Where-Object { $_.Path.ToString() -eq '%HOT%\*' } })
                 $statusObj.HotRuleConfigured = ($hot.Count -gt 0)
             }
         }
