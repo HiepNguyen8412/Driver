@@ -80,7 +80,13 @@ if ($Remove) {
     }
 } else {
     $edition = (Get-WindowsEdition -Online).Edition
-    if ($edition -notin @('Professional', 'ProfessionalN', 'Enterprise', 'EnterpriseN', 'Education', 'EducationN')) {
+    $supportedEditions = @(
+        'Professional', 'ProfessionalN', 'ProfessionalWorkstation', 'ProfessionalWorkstationN',
+        'ProfessionalEducation', 'ProfessionalEducationN',
+        'Enterprise', 'EnterpriseN', 'EnterpriseS', 'EnterpriseSN',
+        'Education', 'EducationN'
+    )
+    if ($edition -notin $supportedEditions) {
         throw "Assigned Access restricted user mode needs Windows Pro, Enterprise, or Education. Detected edition: $edition"
     }
     $client = Get-LocalUser -Name $ClientAccount -ErrorAction Stop
@@ -123,6 +129,8 @@ if ($Remove) {
 
     $profileId = '{E5C3F560-CA62-4F2A-A2E4-0B7C9E8D7A41}'
     $accountName = "$env:COMPUTERNAME\$ClientAccount"
+    $escapedInstallDir = [System.Security.SecurityElement]::Escape($installDir)
+    $escapedAccountName = [System.Security.SecurityElement]::Escape($accountName)
     $configuration = @"
 <?xml version=""1.0"" encoding=""utf-8""?>
 <AssignedAccessConfiguration xmlns=""http://schemas.microsoft.com/AssignedAccess/2017/config"" xmlns:rs5=""http://schemas.microsoft.com/AssignedAccess/201810/config"">
@@ -130,7 +138,7 @@ if ($Remove) {
     <Profile Id=""$profileId"" Name=""DLP read-only USB viewer"">
       <AllAppsList>
         <AllowedApps>
-          <App DesktopAppPath=""$installDir\DlpGui.exe"" rs5:AutoLaunch=""true"" rs5:AutoLaunchArguments=""--client-viewer"" />
+          <App DesktopAppPath=""$escapedInstallDir\DlpGui.exe"" rs5:AutoLaunch=""true"" rs5:AutoLaunchArguments=""--client-viewer"" />
         </AllowedApps>
       </AllAppsList>
       <rs5:FileExplorerNamespaceRestrictions />
@@ -142,7 +150,7 @@ if ($Remove) {
   </Profiles>
   <Configs>
     <Config>
-      <Account>$accountName</Account>
+      <Account>$escapedAccountName</Account>
       <DefaultProfile Id=""$profileId"" />
     </Config>
   </Configs>
@@ -187,6 +195,7 @@ if ($Remove) {
         Remove-LocalGroupMember -Group 'DlpReadOnlyClients' -Member $ClientAccount -ErrorAction SilentlyContinue
     }
     Remove-Item -LiteralPath (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\DLP USB Read Only Viewer.lnk') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $workerPath -Force -ErrorAction SilentlyContinue
     Write-Host 'Assigned Access was restored from backup. Sign out the client account to leave restricted mode.'
 } else {
     Write-Host "Applied read-only Assigned Access for $ClientAccount. Sign out, then sign in to that account to activate it."

@@ -1,6 +1,7 @@
 #include "DlpDriver.h"
 #include <initguid.h>
 #include <devpkey.h>
+#include <ntddvol.h>
 
 // Feature 5 v0.6: versioned Registry A/B snapshot, Kernel-owned persistence.
 // Registry I/O chi o DriverEntry / admin IPC (PASSIVE_LEVEL), khong trong PreOp.
@@ -20,6 +21,8 @@ typedef struct _DLP_F5_STORED_POLICY {
     WCHAR Approvals[DLP_F5_MAX_APPROVALS][DLP_F5_ID_CHARS];
     ULONG Checksum;
 } DLP_F5_STORED_POLICY, *PDLP_F5_STORED_POLICY;
+
+C_ASSERT((FIELD_OFFSET(DLP_F5_STORED_POLICY, Checksum) % sizeof(ULONG)) == 0);
 
 static KMUTEX g_DlpF5PersistenceMutex;
 static WCHAR g_DlpF5RegistryPath[DLP_F5_STORE_PATH_CHARS];
@@ -41,7 +44,7 @@ static ULONG DlpF5Checksum(_In_ const DLP_F5_STORED_POLICY *Policy)
     const UCHAR *bytes = (const UCHAR *)Policy;
     ULONG hash = 2166136261UL;
     ULONG i;
-    for (i = 0; i < FIELD_OFFSET(DLP_F5_STORED_POLICY, Checksum); ++i) {
+    for (i = 0; i < (ULONG)FIELD_OFFSET(DLP_F5_STORED_POLICY, Checksum); ++i) {
         hash = (hash ^ bytes[i]) * 16777619UL;
     }
     return hash;
@@ -231,6 +234,10 @@ VOID DlpF5LoadPersistentPolicy(_In_ PUNICODE_STRING ServicePath)
     if (chars == 0 || chars >= DLP_F5_STORE_PATH_CHARS) return;
     RtlCopyMemory(g_DlpF5RegistryPath, ServicePath->Buffer,
                   ServicePath->Length);
+    while (chars > 0 && g_DlpF5RegistryPath[chars - 1] == L'\\') {
+        --chars;
+    }
+    if (chars == 0) return;
     g_DlpF5RegistryPath[chars] = L'\0';
     status = RtlStringCchCatW(g_DlpF5RegistryPath,
                               RTL_NUMBER_OF(g_DlpF5RegistryPath),
@@ -260,8 +267,33 @@ VOID DlpF5LoadPersistentPolicy(_In_ PUNICODE_STRING ServicePath)
             if (NT_SUCCESS(status)) activeSlot = alternate;
         }
     } else {
+        // ActiveSlot missing/corrupt: recover approvals & highest generation in
+        // degraded Disabled mode so future mutations do not regress Generation.
+        PDLP_F5_STORED_POLICY slotB = (PDLP_F5_STORED_POLICY)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*slotB), DLP_POOL_TAG);
+        NTSTATUS s0 = DlpF5ReadSlot(key, 0, policy);
+        NTSTATUS s1 = (slotB != NULL)
+            ? DlpF5ReadSlot(key, 1, slotB) : STATUS_INSUFFICIENT_RESOURCES;
         degraded = TRUE;
-        status = STATUS_DATA_ERROR;
+        if (NT_SUCCESS(s0) && NT_SUCCESS(s1)) {
+            if (slotB->Generation > policy->Generation) {
+                RtlCopyMemory(policy, slotB, sizeof(*policy));
+                activeSlot = 1;
+            } else {
+                activeSlot = 0;
+            }
+            status = STATUS_SUCCESS;
+        } else if (NT_SUCCESS(s0)) {
+            activeSlot = 0;
+            status = STATUS_SUCCESS;
+        } else if (NT_SUCCESS(s1)) {
+            RtlCopyMemory(policy, slotB, sizeof(*policy));
+            activeSlot = 1;
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_DATA_ERROR;
+        }
+        if (slotB != NULL) ExFreePoolWithTag(slotB, DLP_POOL_TAG);
     }
     ZwClose(key);
 
@@ -294,12 +326,22 @@ DlpF5NormalizeIdentity(_In_reads_(DLP_F5_ID_CHARS) const WCHAR *Input,
     for (i = 0; i < DLP_F5_ID_CHARS; ++i) {
         WCHAR ch = Input[i];
         if (ch == L'\0') {
-            // Prefix phai the hien namespace PnP; BusTypeUSB van la gate rieng.
-            return i > 8 &&
-                ((Output[0] == L'U' && Output[1] == L'S' &&
-                  Output[2] == L'B') ||
-                 (Output[0] == L'S' && Output[1] == L'C' &&
-                  Output[2] == L'S' && Output[3] == L'I'));
+            // Prefix phai the hien namespace PnP kem dau '\'; BusTypeUSB van la gate rieng.
+            if (i <= 8) {
+                return FALSE;
+            }
+            if (Output[0] == L'U' && Output[1] == L'S' &&
+                Output[2] == L'B') {
+                if (Output[3] == L'\\') {
+                    return TRUE;
+                }
+                return Output[3] == L'S' && Output[4] == L'T' &&
+                       Output[5] == L'O' && Output[6] == L'R' &&
+                       Output[7] == L'\\';
+            }
+            return Output[0] == L'S' && Output[1] == L'C' &&
+                   Output[2] == L'S' && Output[3] == L'I' &&
+                   Output[4] == L'\\';
         }
         if (ch < 0x20 || ch == 0x7F) {
             return FALSE;
@@ -327,6 +369,10 @@ VOID DlpF5Initialize(VOID)
 {
     KeInitializeMutex(&g_DlpF5PersistenceMutex, 0);
     KeInitializeSpinLock(&g_DlpData.F5PolicyLock);
+    g_DlpF5RegistryPathValid = FALSE;
+    g_DlpF5ActiveSlot = DLP_F5_SLOT_UNSET;
+    RtlZeroMemory(g_DlpF5RegistryPath, sizeof(g_DlpF5RegistryPath));
+    RtlZeroMemory(g_DlpData.F5Approvals, sizeof(g_DlpData.F5Approvals));
     g_DlpData.F5Generation = 1;
     g_DlpData.F5ApprovalCount = 0;
     InterlockedExchange(&g_DlpData.F5AuditDecisions, 0);
@@ -339,6 +385,359 @@ BOOLEAN DlpF5IsEnabled(VOID)
     return InterlockedCompareExchange(&g_DlpData.F5Mode, 0, 0) != DlpF5Disabled;
 }
 
+typedef enum _DLP_F5_IRPLOCK {
+    DLP_F5_IRPLOCK_CANCELABLE = 0,
+    DLP_F5_IRPLOCK_CANCEL_STARTED = 1,
+    DLP_F5_IRPLOCK_CANCEL_COMPLETE = 2,
+    DLP_F5_IRPLOCK_COMPLETED = 3
+} DLP_F5_IRPLOCK;
+
+typedef struct _DLP_F5_IOCTL_CONTEXT {
+    KEVENT Event;
+    IO_STATUS_BLOCK IoStatus;
+    volatile LONG Lock;
+    UCHAR Data[1];
+} DLP_F5_IOCTL_CONTEXT, *PDLP_F5_IOCTL_CONTEXT;
+
+static IO_COMPLETION_ROUTINE DlpF5IoctlCompletion;
+
+static NTSTATUS
+DlpF5IoctlCompletion(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_reads_opt_(_Inexpressible_("varies")) PVOID Context
+)
+{
+    PDLP_F5_IOCTL_CONTEXT ioctlCtx = (PDLP_F5_IOCTL_CONTEXT)Context;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+
+    if (ioctlCtx != NULL &&
+        InterlockedExchange(&ioctlCtx->Lock, DLP_F5_IRPLOCK_COMPLETED) ==
+            DLP_F5_IRPLOCK_CANCEL_STARTED) {
+        return STATUS_MORE_PROCESSING_REQUIRED;
+    }
+    return STATUS_CONTINUE_COMPLETION;
+}
+
+static NTSTATUS
+DlpF5SendBoundedIoctl(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ ULONG IoControlCode,
+    _In_reads_bytes_opt_(InputBufferLength) PVOID InputBuffer,
+    _In_ ULONG InputBufferLength,
+    _Out_writes_bytes_(OutputBufferLength) PVOID OutputBuffer,
+    _In_ ULONG OutputBufferLength,
+    _Out_opt_ PULONG_PTR BytesReturned
+)
+{
+    PDLP_F5_IOCTL_CONTEXT ctx;
+    SIZE_T payloadOffset;
+    SIZE_T totalSize;
+    PVOID payloadIn = NULL;
+    PVOID payloadOut;
+    PIRP irp;
+    NTSTATUS status;
+
+    if (BytesReturned != NULL) {
+        *BytesReturned = 0;
+    }
+    if (DeviceObject == NULL || OutputBuffer == NULL || OutputBufferLength == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
+        return STATUS_INVALID_LEVEL;
+    }
+
+    payloadOffset = FIELD_OFFSET(DLP_F5_IOCTL_CONTEXT, Data);
+    totalSize = payloadOffset + max(InputBufferLength, OutputBufferLength);
+    ctx = (PDLP_F5_IOCTL_CONTEXT)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, totalSize, DLP_POOL_TAG);
+    if (ctx == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    ctx->Lock = DLP_F5_IRPLOCK_CANCELABLE;
+    KeInitializeEvent(&ctx->Event, NotificationEvent, FALSE);
+
+    payloadOut = ctx->Data;
+    if (InputBuffer != NULL && InputBufferLength > 0) {
+        RtlCopyMemory(ctx->Data, InputBuffer, InputBufferLength);
+        payloadIn = ctx->Data;
+    }
+
+    irp = IoBuildDeviceIoControlRequest(
+        IoControlCode,
+        DeviceObject,
+        payloadIn,
+        InputBufferLength,
+        payloadOut,
+        OutputBufferLength,
+        FALSE,
+        &ctx->Event,
+        &ctx->IoStatus);
+    if (irp == NULL) {
+        ExFreePoolWithTag(ctx, DLP_POOL_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    IoSetCompletionRoutine(
+        irp, DlpF5IoctlCompletion, ctx, TRUE, TRUE, TRUE);
+    status = IoCallDriver(DeviceObject, irp);
+    if (status == STATUS_PENDING) {
+        LARGE_INTEGER interval;
+        interval.QuadPart = -30000000LL;
+        status = KeWaitForSingleObject(
+            &ctx->Event, Executive, KernelMode, FALSE, &interval);
+        if (status == STATUS_TIMEOUT) {
+            if (InterlockedExchange(&ctx->Lock, DLP_F5_IRPLOCK_CANCEL_STARTED) ==
+                    DLP_F5_IRPLOCK_CANCELABLE) {
+                IoCancelIrp(irp);
+                if (InterlockedExchange(&ctx->Lock, DLP_F5_IRPLOCK_CANCEL_COMPLETE) ==
+                        DLP_F5_IRPLOCK_COMPLETED) {
+                    IoCompleteRequest(irp, IO_NO_INCREMENT);
+                }
+            }
+            KeWaitForSingleObject(&ctx->Event, Executive, KernelMode, FALSE, NULL);
+            ExFreePoolWithTag(ctx, DLP_POOL_TAG);
+            return STATUS_IO_TIMEOUT;
+        }
+        status = ctx->IoStatus.Status;
+    }
+
+    if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
+        ULONG_PTR info = ctx->IoStatus.Information;
+        ULONG copyBytes = (info < OutputBufferLength)
+            ? (ULONG)info : OutputBufferLength;
+        if (copyBytes > 0) {
+            RtlCopyMemory(OutputBuffer, payloadOut, copyBytes);
+        }
+        if (BytesReturned != NULL) {
+            *BytesReturned = info;
+        }
+    }
+    ExFreePoolWithTag(ctx, DLP_POOL_TAG);
+    return status;
+}
+
+static NTSTATUS
+DlpF5QueryBusTypeLocal(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Out_ PSTORAGE_BUS_TYPE OutBusType
+)
+{
+    STORAGE_PROPERTY_QUERY query;
+    UCHAR descBuf[sizeof(STORAGE_DEVICE_DESCRIPTOR) + 256];
+    ULONG_PTR bytesReturned = 0;
+    NTSTATUS status;
+
+    *OutBusType = BusTypeUnknown;
+    RtlZeroMemory(&query, sizeof(query));
+    RtlZeroMemory(descBuf, sizeof(descBuf));
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+
+    status = DlpF5SendBoundedIoctl(
+        DeviceObject,
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        &query,
+        sizeof(query),
+        descBuf,
+        sizeof(descBuf),
+        &bytesReturned);
+    if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
+        ULONG_PTR required =
+            (ULONG_PTR)FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, BusType) +
+            sizeof(STORAGE_BUS_TYPE);
+        if (bytesReturned >= required) {
+            PSTORAGE_DEVICE_DESCRIPTOR desc =
+                (PSTORAGE_DEVICE_DESCRIPTOR)descBuf;
+            *OutBusType = desc->BusType;
+            return STATUS_SUCCESS;
+        }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    return status;
+}
+
+static NTSTATUS
+DlpF5ResolveDiskNumber(
+    _In_ PDEVICE_OBJECT VolumeDeviceObject,
+    _Out_ PULONG DiskNumber
+)
+{
+    UCHAR extBuf[sizeof(VOLUME_DISK_EXTENTS) + sizeof(DISK_EXTENT)];
+    STORAGE_DEVICE_NUMBER devNum;
+    ULONG_PTR bytesReturned = 0;
+    NTSTATUS status;
+
+    *DiskNumber = MAXULONG;
+    RtlZeroMemory(extBuf, sizeof(extBuf));
+    status = DlpF5SendBoundedIoctl(
+        VolumeDeviceObject,
+        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        NULL,
+        0,
+        extBuf,
+        sizeof(extBuf),
+        &bytesReturned);
+    if (status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL) {
+        // Multi-disk spanned volume: fail-closed rather than picking one extent.
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (NT_SUCCESS(status)) {
+        PVOLUME_DISK_EXTENTS extents = (PVOLUME_DISK_EXTENTS)extBuf;
+        ULONG_PTR minBytes =
+            (ULONG_PTR)FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) +
+            sizeof(DISK_EXTENT);
+        if (bytesReturned >= minBytes && extents->NumberOfDiskExtents == 1) {
+            *DiskNumber = extents->Extents[0].DiskNumber;
+            return STATUS_SUCCESS;
+        }
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (status == STATUS_IO_TIMEOUT) {
+        return status;
+    }
+
+    RtlZeroMemory(&devNum, sizeof(devNum));
+    bytesReturned = 0;
+    status = DlpF5SendBoundedIoctl(
+        VolumeDeviceObject,
+        IOCTL_STORAGE_GET_DEVICE_NUMBER,
+        NULL,
+        0,
+        &devNum,
+        sizeof(devNum),
+        &bytesReturned);
+    if (NT_SUCCESS(status) &&
+        bytesReturned >= sizeof(devNum) &&
+        devNum.DeviceType == FILE_DEVICE_DISK) {
+        *DiskNumber = devNum.DeviceNumber;
+        return STATUS_SUCCESS;
+    }
+    return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
+}
+
+static NTSTATUS
+DlpF5GetDiskPdoByNumber(
+    _In_ ULONG DiskNumber,
+    _Outptr_result_nullonfailure_ PDEVICE_OBJECT *OutPdo
+)
+{
+    WCHAR pathBuf[64];
+    UNICODE_STRING diskPath;
+    OBJECT_ATTRIBUTES attrs;
+    IO_STATUS_BLOCK ioStatus = { 0 };
+    HANDLE diskHandle = NULL;
+    PFILE_OBJECT fileObj = NULL;
+    PDEVICE_OBJECT relatedDev;
+    STORAGE_BUS_TYPE diskBus = BusTypeUnknown;
+    NTSTATUS status;
+
+    *OutPdo = NULL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
+        return STATUS_INVALID_LEVEL;
+    }
+
+    status = RtlStringCchPrintfW(
+        pathBuf, RTL_NUMBER_OF(pathBuf),
+        L"\\Device\\Harddisk%lu\\Partition0", DiskNumber);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    RtlInitUnicodeString(&diskPath, pathBuf);
+    InitializeObjectAttributes(
+        &attrs, &diskPath,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwOpenFile(
+        &diskHandle,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        &attrs,
+        &ioStatus,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    status = ObReferenceObjectByHandle(
+        diskHandle, 0, *IoFileObjectType, KernelMode,
+        (PVOID *)&fileObj, NULL);
+    ZwClose(diskHandle);
+    if (!NT_SUCCESS(status) || fileObj == NULL) {
+        return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+    }
+
+    relatedDev = IoGetRelatedDeviceObject(fileObj);
+    if (relatedDev == NULL) {
+        ObDereferenceObject(fileObj);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+
+    // Re-verify BusTypeUsb on the resolved disk stack to guard against
+    // surprise-removal DiskNumber reuse.
+    status = DlpF5QueryBusTypeLocal(relatedDev, &diskBus);
+    if (!NT_SUCCESS(status) || diskBus != BusTypeUsb) {
+        ObDereferenceObject(fileObj);
+        return NT_SUCCESS(status) ? STATUS_ACCESS_DENIED : status;
+    }
+
+    *OutPdo = IoGetDeviceAttachmentBaseRef(relatedDev);
+    ObDereferenceObject(fileObj);
+    return (*OutPdo != NULL) ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
+}
+
+static BOOLEAN
+DlpF5QueryPdoIdentity(
+    _In_ PDEVICE_OBJECT Pdo,
+    _Out_writes_(DLP_F5_ID_CHARS) WCHAR *NormalizedOut,
+    _Out_ NTSTATUS *OutDirectStatus,
+    _Out_ NTSTATUS *OutParentStatus,
+    _Out_ PULONG OutRequired,
+    _Out_ PDEVPROPTYPE OutPropertyType
+)
+{
+    WCHAR value[DLP_F5_ID_CHARS] = {0};
+    DEVPROPTYPE propertyType = 0;
+    ULONG required = 0;
+    NTSTATUS status;
+    NTSTATUS directStatus;
+    BOOLEAN identityValid;
+
+    RtlZeroMemory(NormalizedOut, DLP_F5_ID_CHARS * sizeof(WCHAR));
+    status = IoGetDevicePropertyData(Pdo, &DEVPKEY_Device_InstanceId,
+                                     0, 0, sizeof(value), value,
+                                     &required, &propertyType);
+    directStatus = status;
+    identityValid = NT_SUCCESS(status) &&
+        propertyType == DEVPROP_TYPE_STRING &&
+        required >= 2 * sizeof(WCHAR) && required <= sizeof(value) &&
+        (required % sizeof(WCHAR)) == 0 &&
+        DlpF5NormalizeIdentity(value, NormalizedOut);
+
+    if (!identityValid) {
+        RtlZeroMemory(value, sizeof(value));
+        RtlZeroMemory(NormalizedOut, DLP_F5_ID_CHARS * sizeof(WCHAR));
+        propertyType = 0;
+        required = 0;
+        status = IoGetDevicePropertyData(Pdo, &DEVPKEY_Device_Parent,
+                                         0, 0, sizeof(value), value,
+                                         &required, &propertyType);
+        identityValid = NT_SUCCESS(status) &&
+            propertyType == DEVPROP_TYPE_STRING &&
+            required >= 2 * sizeof(WCHAR) && required <= sizeof(value) &&
+            (required % sizeof(WCHAR)) == 0 &&
+            DlpF5NormalizeIdentity(value, NormalizedOut);
+    }
+
+    *OutDirectStatus = directStatus;
+    *OutParentStatus = status;
+    *OutRequired = required;
+    *OutPropertyType = propertyType;
+    return identityValid;
+}
+
 VOID
 DlpF5ClassifyInWorker(_Inout_ PUSB_VOLUME_CONTEXT Ctx,
                       _In_ PDEVICE_OBJECT DiskDeviceObject,
@@ -348,11 +747,10 @@ DlpF5ClassifyInWorker(_Inout_ PUSB_VOLUME_CONTEXT Ctx,
     PDEVICE_OBJECT pdo;
     DEVPROPTYPE propertyType = 0;
     ULONG required = 0;
-    WCHAR value[DLP_F5_ID_CHARS] = {0};
     WCHAR normalized[DLP_F5_ID_CHARS] = {0};
-    NTSTATUS status;
-    NTSTATUS directStatus;
-    BOOLEAN identityValid;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    NTSTATUS directStatus = STATUS_UNSUCCESSFUL;
+    BOOLEAN identityValid = FALSE;
 
     if (InterlockedCompareExchange(&Ctx->F5Origin, 0, 0) ==
             DlpF5OriginOutOfScope) {
@@ -361,13 +759,15 @@ DlpF5ClassifyInWorker(_Inout_ PUSB_VOLUME_CONTEXT Ctx,
 
     if (ExistingType != DlpVolumeUsb &&
         (BusType == BusTypeSata || BusType == BusTypeNvme ||
-         BusType == BusTypeAta || BusType == BusTypeSas)) {
+         BusType == BusTypeAta || BusType == BusTypeSas ||
+         BusType == BusTypeRAID || BusType == BusTypeSpaces ||
+         BusType == BusTypeFibre || BusType == BusTypeScsi)) {
         InterlockedExchange(&Ctx->F5Origin, DlpF5OriginVerifiedInternal);
         InterlockedExchange(&Ctx->F5IdentityState, 3);
         return;
     }
 
-    // Khong bao gio phong cap BusTypeVirtual / Unknown thanh Internal.
+    // Khong bao gio phong cap BusTypeVirtual / FileBackedVirtual / Unknown thanh Internal.
     if (BusType != BusTypeUsb && ExistingType != DlpVolumeUsb) {
         InterlockedExchange(&Ctx->F5IdentityState,
                             BusType == BusTypeUnknown ? 0 : 3);
@@ -383,33 +783,33 @@ DlpF5ClassifyInWorker(_Inout_ PUSB_VOLUME_CONTEXT Ctx,
 
     // IoGetDevicePropertyData yeu cau PDO va system-thread <= APC_LEVEL.
     // Khong duoc goi tu InstanceSetup hoac trong pre-operation path.
-    status = IoGetDevicePropertyData(pdo, &DEVPKEY_Device_InstanceId,
-                                     0, 0, sizeof(value), value,
-                                     &required, &propertyType);
-    directStatus = status;
-    identityValid = NT_SUCCESS(status) && propertyType == DEVPROP_TYPE_STRING &&
-        required >= 2 * sizeof(WCHAR) && required <= sizeof(value) &&
-        DlpF5NormalizeIdentity(value, normalized);
-
-    // On some storage/partition stacks the lowest PDO identifies the
-    // STORAGE volume node, not the USBSTOR disk. Its direct InstanceId then
-    // fails the USB/SCSI namespace check. The PnP parent's InstanceId is a
-    // separate OS-provided property; use it only with already verified USB
-    // BusType and the SAME strict normalization/length checks.
-    if (!identityValid) {
-        RtlZeroMemory(value, sizeof(value));
-        RtlZeroMemory(normalized, sizeof(normalized));
-        propertyType = 0;
-        required = 0;
-        status = IoGetDevicePropertyData(pdo, &DEVPKEY_Device_Parent,
-                                         0, 0, sizeof(value), value,
-                                         &required, &propertyType);
-        identityValid = NT_SUCCESS(status) &&
-            propertyType == DEVPROP_TYPE_STRING &&
-            required >= 2 * sizeof(WCHAR) && required <= sizeof(value) &&
-            DlpF5NormalizeIdentity(value, normalized);
-    }
+    // Thu truoc tren PDO cua DiskDeviceObject (cho superfloppy/raw disk PDO).
+    identityValid = DlpF5QueryPdoIdentity(
+        pdo, normalized, &directStatus, &status, &required, &propertyType);
     ObDereferenceObject(pdo);
+
+    // Tren Windows 10/11 volume co phan vung, FltGetDiskDeviceObject tra ve
+    // volmgr volume node (STORAGE\VOLUME\..., parent ROOT\VOLMGR\0000).
+    // Truy van DiskNumber qua IOCTL va mo \Device\Harddisk<N>\Partition0
+    // de lay PDO vat ly (USBSTOR\DISK... / SCSI\DISK... hoac USB\VID_...).
+    if (!identityValid) {
+        ULONG diskNumber = MAXULONG;
+        NTSTATUS resolveStatus = DlpF5ResolveDiskNumber(DiskDeviceObject, &diskNumber);
+        if (NT_SUCCESS(resolveStatus) && diskNumber != MAXULONG) {
+            PDEVICE_OBJECT diskPdo = NULL;
+            NTSTATUS diskStatus = DlpF5GetDiskPdoByNumber(diskNumber, &diskPdo);
+            if (NT_SUCCESS(diskStatus) && diskPdo != NULL) {
+                identityValid = DlpF5QueryPdoIdentity(
+                    diskPdo, normalized, &directStatus, &status,
+                    &required, &propertyType);
+                ObDereferenceObject(diskPdo);
+            } else {
+                status = diskStatus;
+            }
+        } else if (!NT_SUCCESS(resolveStatus)) {
+            status = resolveStatus;
+        }
+    }
 
     if (identityValid) {
         RtlCopyMemory(Ctx->F5Identity, normalized, sizeof(normalized));
@@ -476,12 +876,13 @@ DlpF5ShouldDeny(_In_ PFLT_CALLBACK_DATA Data,
     if (!approved && mode == DlpF5Audit) {
         InterlockedIncrement(&g_DlpData.F5AuditDecisions);
     }
-    if (denied) {
+    // FastIO denies return FLT_PREOP_DISALLOW_FASTIO and are retried via IRP;
+    // count only the terminal IRP denial to avoid double-counting.
+    if (denied && !FLT_IS_FASTIO_OPERATION(Data)) {
         InterlockedIncrement(&g_DlpData.F5DeniedDecisions);
-    }
-
-    if (denied && Data->Iopb->MajorFunction == IRP_MJ_READ) {
-        InterlockedIncrement(&ctx->DeniedReads);
+        if (Data->Iopb->MajorFunction == IRP_MJ_READ) {
+            InterlockedIncrement(&ctx->DeniedReads);
+        }
     }
     FltReleaseContext(ctx);
     return denied;
@@ -664,12 +1065,19 @@ DlpF5HandleCommand(_In_ const DLP_F5_COMMAND *Command,
                         InterlockedCompareExchange(
                             &ctx->ClassificationPending, 0, 0) != 0) {
                         status = STATUS_INVALID_DEVICE_STATE;
+                    } else if (InterlockedCompareExchange(
+                                   &ctx->F5IdentityState, 4, 3) != 3) {
+                        status = STATUS_DEVICE_BUSY;
                     } else {
-                        // Reset the budget BEFORE exposing Unknown to PreCreate.
-                        InterlockedExchange(&ctx->ClassificationRetries, 0);
                         if (InterlockedCompareExchange(
-                                &ctx->F5IdentityState, 0, 3) != 3) {
+                                &ctx->ClassificationPending, 0, 0) != 0) {
+                            InterlockedExchange(&ctx->F5IdentityState, 3);
                             status = STATUS_DEVICE_BUSY;
+                        } else {
+                            // Reset the budget BEFORE exposing Unknown to PreCreate.
+                            InterlockedExchange(&ctx->ClassificationRetries, 0);
+                            KeMemoryBarrier();
+                            InterlockedExchange(&ctx->F5IdentityState, 0);
                         }
                     }
                 }

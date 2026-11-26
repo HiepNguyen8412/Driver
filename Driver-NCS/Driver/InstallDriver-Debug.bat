@@ -123,7 +123,7 @@ if exist "%windir%\System32\drivers\DlpMinifilter.sys" (
 fltmc unload DlpMinifilter >>"%LOGFILE%" 2>&1
 rem sc stop is intentionally NOT used: the filter forbids service-stop unload.
 timeout /t 1 /nobreak >nul
-fltmc filters | findstr /i /c:"DlpMinifilter" >nul
+fltmc filters | findstr /i /r /c:"^DlpMinifilter " >nul
 if not errorlevel 1 (
     echo [LOI] Ban driver cu van con duoc nap; khong the dam bao thay bang ban moi.
     >>"%LOGFILE%" echo ERROR: old filter still loaded after unload attempt.
@@ -154,7 +154,7 @@ if errorlevel 1 (
         goto :fail
     )
 ) else (
-    sc config DlpMinifilter start= auto binPath= "\SystemRoot\System32\drivers\DlpMinifilter.sys" group= "FSFilter Activity Monitor" depend= FltMgr >>"%LOGFILE%" 2>&1
+    sc config DlpMinifilter type= filesys start= auto binPath= "\SystemRoot\System32\drivers\DlpMinifilter.sys" group= "FSFilter Activity Monitor" depend= FltMgr displayname= "USB DLP Minifilter Driver" >>"%LOGFILE%" 2>&1
     if errorlevel 1 (
         echo [LOI] Khong cap nhat duoc service DlpMinifilter. Xem InstallDriver.log.
         >>"%LOGFILE%" echo ERROR: sc config failed.
@@ -172,7 +172,7 @@ echo [6/6] Nap driver va kiem tra service, F2/F5 IPC...
 sc start DlpMinifilter >>"%LOGFILE%" 2>&1
 fltmc load DlpMinifilter >>"%LOGFILE%" 2>&1
 timeout /t 2 /nobreak >nul
-fltmc filters | findstr /i /c:"DlpMinifilter" >nul
+fltmc filters | findstr /i /r /c:"^DlpMinifilter " >nul
 if errorlevel 1 (
     echo [LOI] Driver chua duoc nap vao kernel.
     echo Xem InstallDriver.log de biet ma loi cua sc, fltmc va Registry.
@@ -180,7 +180,7 @@ if errorlevel 1 (
     fltmc filters >>"%LOGFILE%" 2>&1
     goto :fail
 )
-sc query DlpMinifilter | findstr /i /c:"STATE" | findstr /i /c:"RUNNING" >nul
+sc query DlpMinifilter | findstr /i /c:"STATE" | findstr /r /c:": *4 " >nul
 if errorlevel 1 (
     echo [LOI] Filter co trong danh sach nhung service khong o trang thai RUNNING.
     >>"%LOGFILE%" echo ERROR: service is not RUNNING.

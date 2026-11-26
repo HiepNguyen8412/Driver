@@ -153,15 +153,15 @@ switch ($Action) {
 
         try {
             $effectivePolicy = Get-AppLockerPolicy -Effective -ErrorAction Stop
-            $scriptRules = $effectivePolicy.RuleCollections["Script"]
-            $msiRules = $effectivePolicy.RuleCollections["Msi"]
+            $scriptRules = $effectivePolicy.RuleCollections | Where-Object { $_.RuleCollectionType -eq 'Script' } | Select-Object -First 1
+            $msiRules = $effectivePolicy.RuleCollections | Where-Object { $_.RuleCollectionType -eq 'Msi' } | Select-Object -First 1
 
-            $hotScriptRule = $scriptRules | Where-Object { $_.Conditions.Path -contains "%HOT%\*" }
-            $hotMsiRule = $msiRules | Where-Object { $_.Conditions.Path -contains "%HOT%\*" }
+            $hotScriptRule = @($scriptRules | Where-Object { $_.PathConditions | Where-Object { $_.Path -eq '%HOT%\*' } })
+            $hotMsiRule = @($msiRules | Where-Object { $_.PathConditions | Where-Object { $_.Path -eq '%HOT%\*' } })
 
             Write-Host ("Chinh sach Script Enforcement  : " + $(if ($scriptRules) { $scriptRules.EnforcementMode } else { "NotConfigured" }))
-            Write-Host ("Quy tac chan Script %HOT%      : " + $(if ($hotScriptRule) { "DA CAU HINH (" + $hotScriptRule.Action + ")" } else { "Chua co" }))
-            Write-Host ("Quy tac chan MSI %HOT%         : " + $(if ($hotMsiRule) { "DA CAU HINH (" + $hotMsiRule.Action + ")" } else { "Chua co" }))
+            Write-Host ("Quy tac chan Script %HOT%      : " + $(if ($hotScriptRule.Count -gt 0) { "DA CAU HINH (" + (($hotScriptRule | ForEach-Object { $_.Action }) -join ', ') + ")" } else { "Chua co" }))
+            Write-Host ("Quy tac chan MSI %HOT%         : " + $(if ($hotMsiRule.Count -gt 0) { "DA CAU HINH (" + (($hotMsiRule | ForEach-Object { $_.Action }) -join ', ') + ")" } else { "Chua co" }))
         }
         catch {
             Write-Host "Chinh sach AppLocker hien tai  : Chua khoi tao hoac khong co quyen truy van." -ForegroundColor Yellow
@@ -264,7 +264,7 @@ switch ($Action) {
         )
 
         $removedCount = 0
-        foreach ($ruleNode in @($xmlDoc.SelectNodes("//FilePathRule"))) {
+        foreach ($ruleNode in @($xmlDoc.SelectNodes("//*[local-name()='FilePathRule']"))) {
             if ($ourRuleIds -contains $ruleNode.Id -or ($ruleNode.Name -and $ruleNode.Name.StartsWith("Driver-NCS"))) {
                 $parentNode = $ruleNode.ParentNode
                 [void]$parentNode.RemoveChild($ruleNode)
@@ -306,11 +306,11 @@ switch ($Action) {
 
         try {
             $effectivePolicy = Get-AppLockerPolicy -Effective -ErrorAction Stop
-            $scriptRules = $effectivePolicy.RuleCollections["Script"]
+            $scriptRules = $effectivePolicy.RuleCollections | Where-Object { $_.RuleCollectionType -eq 'Script' } | Select-Object -First 1
             if ($scriptRules) {
                 $statusObj.EnforcementMode = $scriptRules.EnforcementMode.ToString()
-                $hot = $scriptRules | Where-Object { $_.Conditions.Path -contains "%HOT%\*" }
-                $statusObj.HotRuleConfigured = ($null -ne $hot)
+                $hot = @($scriptRules | Where-Object { $_.PathConditions | Where-Object { $_.Path -eq '%HOT%\*' } })
+                $statusObj.HotRuleConfigured = ($hot.Count -gt 0)
             }
         }
         catch {}

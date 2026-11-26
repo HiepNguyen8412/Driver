@@ -8,10 +8,10 @@ if not exist "%~dp0InstallDriver-Release.bat" (
     exit /b 1
 )
 
-echo Trinh chan doan se chay cung luong cai dat chinh va ghi log vao InstallDriver.log.
+echo Trinh chan doan se chay cung luong cai dat chinh va ghi log vao Driver\InstallDriver.log.
 echo Hay chay file nay bang quyen Administrator.
 echo.
 call "%~dp0InstallDriver-Release.bat"
 set "RESULT=%ERRORLEVEL%"
-if not "%RESULT%"=="0" echo [LOI] Cai dat that bai. Xem InstallDriver.log.
+if not "%RESULT%"=="0" echo [LOI] Cai dat that bai. Xem Driver\InstallDriver.log.
 exit /b %RESULT%

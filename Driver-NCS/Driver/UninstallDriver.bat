@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 title Go bo USB DLP Minifilter Driver
 
-net session >nul 2>&1
+fltmc filters >nul 2>&1
 if errorlevel 1 (
     echo [LOI] Hay chay file nay bang Run as administrator.
     pause
@@ -38,7 +38,6 @@ if not errorlevel 1 (
 
 sc query DlpMinifilter >nul 2>&1
 if not errorlevel 1 (
-    sc stop DlpMinifilter >>"%~dp0UninstallDriver.log" 2>&1
     sc delete DlpMinifilter >>"%~dp0UninstallDriver.log" 2>&1
     sc query DlpMinifilter >nul 2>&1
     if not errorlevel 1 (

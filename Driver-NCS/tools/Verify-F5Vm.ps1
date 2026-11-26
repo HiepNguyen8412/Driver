@@ -74,14 +74,18 @@ try {
         throw "SYS_UNSIGNED: driver has no embedded Authenticode signer: $driverPath"
     }
     $candidateCertificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certPath)
-    $embeddedThumbprint = $signature.SignerCertificate.Thumbprint
-    $candidateThumbprint = $candidateCertificate.Thumbprint
-    Write-Host ("[INFO] SYS signer thumbprint: " + $embeddedThumbprint)
-    Write-Host ("[INFO] CER thumbprint:        " + $candidateThumbprint)
-    Write-Host ("[INFO] Signature status before cert import: " + $signature.Status)
-    if ($embeddedThumbprint -ne $candidateThumbprint) {
-        throw ("SIGNER_MISMATCH: SYS is signed by " + $embeddedThumbprint +
-            ", but certificate at " + $certPath + " is " + $candidateThumbprint)
+    try {
+        $embeddedThumbprint = $signature.SignerCertificate.Thumbprint
+        $candidateThumbprint = $candidateCertificate.Thumbprint
+        Write-Host ("[INFO] SYS signer thumbprint: " + $embeddedThumbprint)
+        Write-Host ("[INFO] CER thumbprint:        " + $candidateThumbprint)
+        Write-Host ("[INFO] Signature status before cert import: " + $signature.Status)
+        if ($embeddedThumbprint -ne $candidateThumbprint) {
+            throw ("SIGNER_MISMATCH: SYS is signed by " + $embeddedThumbprint +
+                ", but certificate at " + $certPath + " is " + $candidateThumbprint)
+        }
+    } finally {
+        $candidateCertificate.Dispose()
     }
 
     $expectedHash = (Get-FileHash -LiteralPath $driverPath -Algorithm SHA256).Hash
@@ -100,35 +104,50 @@ try {
             throw "SYS đã cài không trùng SYS $Configuration mới! Installed=$installedHash; Expected=$expectedHash"
         }
 
+        function Invoke-NativeQuiet {
+            param([Parameter(Mandatory = $true)][scriptblock]$Command)
+            $prevAction = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $output = & $Command
+                $code = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevAction
+            }
+            $lines = @($output | ForEach-Object { $_.ToString() })
+            return [PSCustomObject]@{
+                ExitCode = $code
+                Text     = ($lines -join "`n")
+            }
+        }
+
         # Get-Service does not enumerate device-driver services (Microsoft docs).
         # sc.exe query <name> does query FILE_SYSTEM_DRIVER and reports numeric state 4.
-        $driverState = & sc.exe query DlpMinifilter 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw ("sc.exe query DlpMinifilter failed: " + ($driverState -join ' | '))
+        $driverStateRes = Invoke-NativeQuiet { & sc.exe query DlpMinifilter 2>&1 }
+        if ($driverStateRes.ExitCode -ne 0) {
+            throw ("sc.exe query DlpMinifilter failed: " + ($driverStateRes.Text -replace "\r?\n", ' | '))
         }
-        $stateText = $driverState -join "`n"
-        if ($stateText -notmatch '(?im)^\s*STATE\s*:\s*4\b') {
-            throw "DlpMinifilter chưa RUNNING theo sc.exe query: $stateText"
+        if ($driverStateRes.Text -notmatch '(?im)^\s*STATE\s*:\s*4\b') {
+            throw "DlpMinifilter chưa RUNNING theo sc.exe query: $($driverStateRes.Text)"
         }
-        $filters = & fltmc.exe filters 2>&1
-        if ($LASTEXITCODE -ne 0 -or (($filters -join "`n") -notmatch 'DlpMinifilter')) {
+        $filtersRes = Invoke-NativeQuiet { & fltmc.exe filters 2>&1 }
+        if ($filtersRes.ExitCode -ne 0 -or ($filtersRes.Text -notmatch '(?im)^DlpMinifilter\b')) {
             throw 'Filter chưa hiện trong fltmc filters.'
         }
 
         # One driver hosts all three features. Verify the F2 query IPC as
         # well as F5; neither query is a USB enforcement/functional test.
         Write-Host "[*] Xác nhận Feature 2 policy query bằng CLI $Configuration..."
-        $executionOutput = & $cliPath exec status 2>&1
-        $executionExitCode = $LASTEXITCODE
-        $executionText = $executionOutput -join "`n"
-        Write-Host $executionText
-        if ($executionExitCode -ne 0 -or $executionText -notmatch 'Master Switch') {
+        $executionRes = Invoke-NativeQuiet { & $cliPath exec status 2>&1 }
+        Write-Host $executionRes.Text
+        if ($executionRes.ExitCode -ne 0 -or $executionRes.Text -notmatch 'Master Switch') {
             throw 'F2 policy query chưa được Kernel trả lời hợp lệ.'
         }
 
         Write-Host "[*] Xác nhận Feature 5 policy query bằng CLI $Configuration..."
-        & $cliPath f5 status
-        if ($LASTEXITCODE -ne 0) {
+        $f5Res = Invoke-NativeQuiet { & $cliPath f5 status 2>&1 }
+        Write-Host $f5Res.Text
+        if ($f5Res.ExitCode -ne 0 -or $f5Res.Text -notmatch 'F5 mode=') {
             throw 'F5 IPC không được Kernel ACK. Không thể xác nhận driver đang chạy hỗ trợ Feature 5.'
         }
         Write-Host '[OK] Service/SYS, F2 query, F5 query checked. F1/F2/F5 enforcement still requires separate VM tests.'
