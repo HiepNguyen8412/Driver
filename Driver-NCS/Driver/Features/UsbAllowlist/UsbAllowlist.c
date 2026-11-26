@@ -426,7 +426,7 @@ DlpF5SendBoundedIoctl(
     _In_ ULONG IoControlCode,
     _In_reads_bytes_opt_(InputBufferLength) PVOID InputBuffer,
     _In_ ULONG InputBufferLength,
-    _Out_writes_bytes_(OutputBufferLength) PVOID OutputBuffer,
+    _Inout_updates_bytes_(OutputBufferLength) PVOID OutputBuffer,
     _In_ ULONG OutputBufferLength,
     _Out_opt_ PULONG_PTR BytesReturned
 )
@@ -441,6 +441,9 @@ DlpF5SendBoundedIoctl(
 
     if (BytesReturned != NULL) {
         *BytesReturned = 0;
+    }
+    if (OutputBuffer != NULL && OutputBufferLength > 0) {
+        RtlZeroMemory(OutputBuffer, OutputBufferLength);
     }
     if (DeviceObject == NULL || OutputBuffer == NULL || OutputBufferLength == 0) {
         return STATUS_INVALID_PARAMETER;
