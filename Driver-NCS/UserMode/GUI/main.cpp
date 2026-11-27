@@ -93,6 +93,7 @@ struct UsbDeviceInfo {
   RECT F5ApprovalBtnRect; // Feature 5: phê duyệt / thu hồi USB
   RECT CardRect;          // Vị trí toàn bộ thẻ USB
   BOOL F5Approved;
+  ULONG F5Permission;     // DLP_F5_PERM (0=ReadOnly, 1=ReadWrite, 2=Full)
   BOOL F5InspectOk;
   ULONG F5Origin;
   ULONG F5IdentityState;
@@ -994,6 +995,7 @@ BOOL SendF5ModeToDriver(ULONG mode) {
 }
 
 static BOOL SendF5ApprovalToDriver(const WCHAR *identity, BOOL approve,
+                                   ULONG permission,
                                    ULONG generation, WCHAR *error,
                                    size_t errorChars) {
   if (identity == NULL || identity[0] == L'\0')
@@ -1001,6 +1003,7 @@ static BOOL SendF5ApprovalToDriver(const WCHAR *identity, BOOL approve,
   DLP_F5_COMMAND command = {};
   DLP_F5_REPLY reply = {};
   command.Command = approve ? DlpCmdF5Approve : DlpCmdF5Revoke;
+  command.Mode = permission;
   command.ExpectedGeneration = generation;
   if (FAILED(StringCchCopyW(command.Identity, ARRAYSIZE(command.Identity),
                             identity)))
@@ -1040,6 +1043,7 @@ static BOOL InspectF5UsbDevice(UsbDeviceInfo &dev) {
   dev.F5Origin = reply.Origin;
   dev.F5IdentityState = reply.IdentityState;
   dev.F5Approved = reply.Approved ? TRUE : FALSE;
+  dev.F5Permission = (ULONG)reply.Permission;
   if (reply.IdentityState == 2) {
     StringCchCopyW(dev.F5Identity, ARRAYSIZE(dev.F5Identity), reply.Identity);
   } else {
@@ -1069,8 +1073,13 @@ static UsbWhitelistRow GetUsbWhitelistRow(const UsbDeviceInfo &dev,
             L"Ngoài phạm vi"};
   if (dev.F5Origin == DlpF5OriginUsb && dev.F5IdentityState == 2 &&
       dev.F5Identity[0]) {
-    if (dev.F5Approved)
-      return {Action::Revoke, L"Đã phê duyệt", L"Xóa whitelist"};
+    if (dev.F5Approved) {
+      if (dev.F5Permission == DlpF5PermReadWrite)
+        return {Action::Revoke, L"Đã duyệt: Đọc/Ghi (An toàn)", L"Quản lý quyền"};
+      if (dev.F5Permission == DlpF5PermFull)
+        return {Action::Revoke, L"Đã duyệt: Toàn quyền (IT)", L"Quản lý quyền"};
+      return {Action::Revoke, L"Đã duyệt: Chỉ đọc", L"Quản lý quyền"};
+    }
     return {Action::Approve, L"Sẵn sàng phê duyệt", L"Thêm whitelist"};
   }
   if (dev.F5IdentityState == 3 ||
@@ -3014,10 +3023,6 @@ static void HandleUsbWhitelistClick(HWND hWnd, UsbDeviceInfo selected) {
 
   WCHAR identity[DLP_F5_ID_CHARS] = {};
   StringCchCopyW(identity, ARRAYSIZE(identity), selected.F5Identity);
-  if (displayed == Action::Revoke &&
-      MessageBoxW(hWnd, L"Xóa USB này khỏi whitelist?", L"Thu hồi quyền USB",
-                  MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
-    return;
 
   WCHAR *note = g_App.F5ActionNote;
   const size_t cap = ARRAYSIZE(g_App.F5ActionNote);
@@ -3049,26 +3054,92 @@ static void HandleUsbWhitelistClick(HWND hWnd, UsbDeviceInfo selected) {
     StringCchPrintfW(note, cap,
                      L"%c: Driver chưa chấp nhận yêu cầu nhận diện lại.",
                      selected.DriveLetter);
+  } else if (displayed == Action::Revoke) {
+    POINT cursorPt = {};
+    GetCursorPos(&cursorPt);
+
+    HMENU hMenu = CreatePopupMenu();
+    AppendMenuW(hMenu, MF_STRING, 10, L"❌ Xóa whitelist (Thu hồi phê duyệt)");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hMenu, MF_STRING, 1, L"✏️ Đổi quyền: Đọc & Ghi (Làm việc văn phòng - Chặn virus)");
+    AppendMenuW(hMenu, MF_STRING, 2, L"✏️ Đổi quyền: Chỉ đọc (Read-Only)");
+    AppendMenuW(hMenu, MF_STRING, 3, L"✏️ Đổi quyền: Toàn quyền (IT Full Access)");
+    SetForegroundWindow(hWnd);
+    int cmd = TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, cursorPt.x, cursorPt.y, 0, hWnd, NULL);
+    DestroyMenu(hMenu);
+    if (cmd == 0) return;
+
+    if (cmd == 10) {
+      WCHAR error[96] = L"Định danh không hợp lệ.";
+      const BOOL approve = FALSE;
+      if (!SendF5ApprovalToDriver(identity, approve, 0, g_App.F5Generation, error, ARRAYSIZE(error))) {
+        StringCchPrintfW(note, cap, L"%c: %s", selected.DriveLetter, error);
+      } else if (!InspectF5UsbDevice(selected) ||
+                 selected.F5Origin != DlpF5OriginUsb ||
+                 selected.F5IdentityState != 2 ||
+                 wcscmp(identity, selected.F5Identity) != 0 ||
+                 selected.F5Approved) {
+        StringCchPrintfW(note, cap,
+                         L"%c: Driver đã nhận lệnh. Chưa xác nhận được kết quả "
+                         L"trên USB đã chọn.",
+                         selected.DriveLetter);
+      } else {
+        StringCchPrintfW(note, cap, L"%c: Đã thu hồi phê duyệt USB.", selected.DriveLetter);
+      }
+    } else {
+      ULONG perm = DlpF5PermReadWrite;
+      if (cmd == 2) perm = DlpF5PermReadOnly;
+      else if (cmd == 3) perm = DlpF5PermFull;
+
+      WCHAR error[96] = L"Lỗi cập nhật.";
+      const BOOL approve = TRUE;
+      if (!SendF5ApprovalToDriver(identity, approve, perm, g_App.F5Generation, error, ARRAYSIZE(error))) {
+        StringCchPrintfW(note, cap, L"%c: %s", selected.DriveLetter, error);
+      } else if (!InspectF5UsbDevice(selected) ||
+                 selected.F5Origin != DlpF5OriginUsb ||
+                 selected.F5IdentityState != 2 ||
+                 wcscmp(identity, selected.F5Identity) != 0 ||
+                 !selected.F5Approved) {
+        StringCchPrintfW(note, cap,
+                         L"%c: Driver đã nhận lệnh. Chưa xác nhận được kết quả "
+                         L"trên USB đã chọn.",
+                         selected.DriveLetter);
+      } else {
+        StringCchPrintfW(note, cap, L"%c: Đã cập nhật quyền USB thành công.", selected.DriveLetter);
+      }
+    }
   } else {
-    const BOOL approve = displayed == Action::Approve;
+    POINT cursorPt = {};
+    GetCursorPos(&cursorPt);
+
+    HMENU hMenu = CreatePopupMenu();
+    AppendMenuW(hMenu, MF_STRING, 1, L"1. Cho phép Đọc & Ghi (Làm việc văn phòng - Chặn virus) [Khuyên dùng]");
+    AppendMenuW(hMenu, MF_STRING, 2, L"2. Chỉ đọc (Read-Only - Chặn ghi & Chặn thực thi)");
+    AppendMenuW(hMenu, MF_STRING, 3, L"3. Toàn quyền (IT Full Access - Cho phép cả chạy phần mềm)");
+    SetForegroundWindow(hWnd);
+    int cmd = TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, cursorPt.x, cursorPt.y, 0, hWnd, NULL);
+    DestroyMenu(hMenu);
+    if (cmd == 0) return;
+
+    ULONG perm = DlpF5PermReadWrite;
+    if (cmd == 2) perm = DlpF5PermReadOnly;
+    else if (cmd == 3) perm = DlpF5PermFull;
+
     WCHAR error[96] = L"Định danh không hợp lệ.";
-    if (!SendF5ApprovalToDriver(identity, approve, g_App.F5Generation, error,
-                                ARRAYSIZE(error))) {
+    const BOOL approve = TRUE;
+    if (!SendF5ApprovalToDriver(identity, approve, perm, g_App.F5Generation, error, ARRAYSIZE(error))) {
       StringCchPrintfW(note, cap, L"%c: %s", selected.DriveLetter, error);
     } else if (!InspectF5UsbDevice(selected) ||
                selected.F5Origin != DlpF5OriginUsb ||
                selected.F5IdentityState != 2 ||
                wcscmp(identity, selected.F5Identity) != 0 ||
-               selected.F5Approved != approve) {
+               !selected.F5Approved) {
       StringCchPrintfW(note, cap,
                        L"%c: Driver đã nhận lệnh. Chưa xác nhận được kết quả "
                        L"trên USB đã chọn.",
                        selected.DriveLetter);
     } else {
-      StringCchPrintfW(note, cap,
-                       approve ? L"%c: Đã thêm USB vào whitelist."
-                               : L"%c: Đã thu hồi phê duyệt USB.",
-                       selected.DriveLetter);
+      StringCchPrintfW(note, cap, L"%c: Đã thêm USB vào whitelist thành công.", selected.DriveLetter);
     }
   }
   RefreshUsbDevices(); // Includes PnP state and filesystem metadata after the

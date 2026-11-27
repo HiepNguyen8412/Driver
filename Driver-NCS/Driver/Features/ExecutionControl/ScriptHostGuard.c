@@ -325,10 +325,17 @@ DlpScriptHostGuardPreCreate(
     DLP_VOLUME_TYPE volType = DLP_EXTRACT_TYPE(state);
     BOOLEAN isRemovable =
         (InterlockedCompareExchange(&volCtx->IsRemovableMedia, 0, 0) != 0);
+    ULONG f5Perm = DlpF5PermReadOnly;
+    BOOLEAN isApproved = DlpF5GetVolumeApprovalState(volCtx, &f5Perm);
     FltReleaseContext(volCtx);
 
     // Nếu là ổ đĩa nội bộ (C:\, SSD/NVMe) -> Cho phép script chạy bình thường
     if (volType == DlpVolumeInternal) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    // Chỉ miễn trừ Script Host nếu USB được cấp quyền Full-Access (IT) trong Whitelist
+    if (isApproved && f5Perm == DlpF5PermFull) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 

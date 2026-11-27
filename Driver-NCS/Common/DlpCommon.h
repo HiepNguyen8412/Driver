@@ -83,6 +83,15 @@ typedef enum _DLP_F5_ORIGIN {
   DlpF5OriginUsb = 3
 } DLP_F5_ORIGIN;
 
+//
+// Phân quyền chi tiết cho thiết bị USB trong Feature 5 Whitelist:
+//
+typedef enum _DLP_F5_PERM {
+  DlpF5PermReadOnly  = 0, // Mặc định: Chỉ đọc. F1 chặn ghi, F2 chặn thực thi
+  DlpF5PermReadWrite = 1, // Làm việc văn phòng: Được đọc & ghi. Miễn trừ F1, NHƯNG VẪN CHẶN F2 (chống mã độc)
+  DlpF5PermFull      = 2  // Quản trị viên IT: Toàn quyền. Miễn trừ cả F1 và F2
+} DLP_F5_PERM;
+
 typedef struct _DLP_F5_COMMAND {
   DLP_COMMAND_TYPE Command;
   ULONG Version;
@@ -101,7 +110,8 @@ typedef struct _DLP_F5_REPLY {
   ULONG Origin;
   ULONG IdentityState; // 0=unknown, 1=in-flight, 2=valid, 3=unavailable
   BOOLEAN Approved;
-  UCHAR Reserved[3];
+  UCHAR Permission;    // DLP_F5_PERM (0=ReadOnly, 1=ReadWrite, 2=Full)
+  UCHAR Reserved[2];
   LONG AuditDecisions; // callback counts, not a durable audit trail
   LONG DeniedDecisions;
   WCHAR Identity[DLP_F5_ID_CHARS];

@@ -345,6 +345,8 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
   status = FltGetVolumeContext(g_DlpData.FilterHandle, volume,
                                (PFLT_CONTEXT *)&volCtx);
 
+  BOOLEAN isApprovedUsb = FALSE;
+  ULONG f5Perm = DlpF5PermReadOnly;
   if (NT_SUCCESS(status) && volCtx != NULL) {
     LONG64 state =
         InterlockedCompareExchange64(&volCtx->CombinedPolicyState, 0, 0);
@@ -355,6 +357,10 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
     if (type == DlpVolumeUnknown && volCtx->VolumeName[0] != L'\0') {
       RtlCopyMemory(cachedVolName, volCtx->VolumeName, sizeof(cachedVolName));
       cachedVolName[ARRAYSIZE(cachedVolName) - 1] = L'\0';
+    }
+
+    if (DlpF5GetVolumeApprovalState(volCtx, &f5Perm)) {
+      isApprovedUsb = TRUE;
     }
 
     FltReleaseContext(volCtx);
@@ -387,7 +393,16 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
 
   // TRƯỜNG HỢP B: Ổ USB đã xác minh (DlpVolumeUsb)
   // -> TỪ CHỐI (DENY). Chặn tạo tiến trình ngay tại kernel.
+  // NGOẠI TRỪ: USB được cấp quyền Full-Access (IT) trong Feature 5 Whitelist.
+  // Các quyền Read-Only (0) và Read-Write (1) VẪN BỊ CHẶN để ngăn mã độc/ransomware.
   if (type == DlpVolumeUsb) {
+    if (isApprovedUsb && f5Perm == DlpF5PermFull) {
+      DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                 "[DLP/EXEC] Allowed Full-Access approved USB process: PID=%p\n",
+                 ProcessId);
+      return;
+    }
+
     CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
     InterlockedIncrement(&g_DlpData.DeniedPeExecutions);
     InterlockedIncrement(&g_DlpData.DeniedUsbExecutions);
@@ -406,6 +421,10 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
   InterlockedIncrement(&g_DlpData.ExecutionUnknownVolumeCount);
 
   if (isRemovable) {
+    if (isApprovedUsb && f5Perm == DlpF5PermFull) {
+      return;
+    }
+
     // Thiết bị gắn cờ FILE_REMOVABLE_MEDIA khi worker chưa hoàn tất BusType:
     // luôn chặn ngay cả ở Permissive Mode để đóng cửa sổ race khi mới cắm USB.
     CreateInfo->CreationStatus = STATUS_ACCESS_DENIED;
@@ -423,6 +442,10 @@ VOID DlpProcessCreateNotifyEx(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
   }
 
   if (strictMode) {
+    if (isApprovedUsb && f5Perm == DlpF5PermFull) {
+      return;
+    }
+
     //
     // ĐIỀU KIỆN AN TOÀN KHI BẬT STRICT MODE (Strict Mode Safety Guardrails):
     // Chỉ miễn trừ nếu FileOpenNameAvailable, volume thật khớp SystemVolumeName

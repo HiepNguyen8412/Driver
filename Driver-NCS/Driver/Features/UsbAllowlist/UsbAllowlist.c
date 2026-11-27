@@ -14,7 +14,7 @@
 // PreOp. Identity la PnP instance id cua storage PDO, khong phai khoa mat ma.
 
 #define DLP_F5_STORE_MAGIC 0x35504C44UL // 'DLP5' (little endian)
-#define DLP_F5_STORE_VERSION 1UL
+#define DLP_F5_STORE_VERSION 2UL
 #define DLP_F5_STORE_PATH_CHARS 512
 #define DLP_F5_SLOT_UNSET MAXULONG
 
@@ -25,6 +25,7 @@ typedef struct _DLP_F5_STORED_POLICY {
   ULONG Mode;
   ULONG ApprovalCount;
   WCHAR Approvals[DLP_F5_MAX_APPROVALS][DLP_F5_ID_CHARS];
+  ULONG Permissions[DLP_F5_MAX_APPROVALS];
   ULONG Checksum;
 } DLP_F5_STORED_POLICY, *PDLP_F5_STORED_POLICY;
 
@@ -67,6 +68,9 @@ DlpF5ValidateStoredPolicy(_In_ const DLP_F5_STORED_POLICY *Policy) {
     return FALSE;
   }
   for (i = 0; i < Policy->ApprovalCount; ++i) {
+    if (Policy->Permissions[i] > DlpF5PermFull) {
+      return FALSE;
+    }
     if (!DlpF5NormalizeIdentity(Policy->Approvals[i], normalized) ||
         RtlCompareMemory(normalized, Policy->Approvals[i],
                          sizeof(normalized)) != sizeof(normalized)) {
@@ -320,6 +324,8 @@ VOID DlpF5LoadPersistentPolicy(_In_ PUNICODE_STRING ServicePath) {
     g_DlpData.F5ApprovalCount = policy->ApprovalCount;
     RtlCopyMemory(g_DlpData.F5Approvals, policy->Approvals,
                   sizeof(policy->Approvals));
+    RtlCopyMemory(g_DlpData.F5Permissions, policy->Permissions,
+                  sizeof(policy->Permissions));
     // Never Enforce on corrupt/degraded policy or unknown SystemRoot.
     g_DlpData.F5Mode = DlpF5Disabled;
     if (!degraded &&
@@ -396,6 +402,7 @@ VOID DlpF5Initialize(VOID) {
   g_DlpF5ActiveSlot = DLP_F5_SLOT_UNSET;
   RtlZeroMemory(g_DlpF5RegistryPath, sizeof(g_DlpF5RegistryPath));
   RtlZeroMemory(g_DlpData.F5Approvals, sizeof(g_DlpData.F5Approvals));
+  RtlZeroMemory(g_DlpData.F5Permissions, sizeof(g_DlpData.F5Permissions));
   g_DlpData.F5Generation = 1;
   g_DlpData.F5ApprovalCount = 0;
   InterlockedExchange(&g_DlpData.F5AuditDecisions, 0);
@@ -907,6 +914,61 @@ BOOLEAN DlpF5ShouldVetoBypass(_In_ PCFLT_RELATED_OBJECTS FltObjects) {
          origin != DlpF5OriginVerifiedInternal;
 }
 
+BOOLEAN DlpF5GetVolumeApprovalState(_In_opt_ PUSB_VOLUME_CONTEXT Ctx,
+                                    _Out_opt_ PULONG OutPermission) {
+  if (Ctx == NULL) {
+    return FALSE;
+  }
+  if (!DlpF5IsEnabled()) {
+    return FALSE;
+  }
+  LONG origin = InterlockedCompareExchange(&Ctx->F5Origin, 0, 0);
+  LONG identityState = InterlockedCompareExchange(&Ctx->F5IdentityState, 0, 0);
+  if (origin != DlpF5OriginUsb || identityState != 2) {
+    return FALSE;
+  }
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&g_DlpData.F5PolicyLock, &oldIrql);
+  BOOLEAN approved = FALSE;
+  ULONG perm = DlpF5PermReadOnly;
+  ULONG i;
+  for (i = 0; i < g_DlpData.F5ApprovalCount; ++i) {
+    if (RtlCompareMemory(g_DlpData.F5Approvals[i], Ctx->F5Identity,
+                         DLP_F5_ID_CHARS * sizeof(WCHAR)) ==
+        DLP_F5_ID_CHARS * sizeof(WCHAR)) {
+      approved = TRUE;
+      perm = g_DlpData.F5Permissions[i];
+      break;
+    }
+  }
+  KeReleaseSpinLock(&g_DlpData.F5PolicyLock, oldIrql);
+  if (approved && OutPermission != NULL) {
+    *OutPermission = perm;
+  }
+  return approved;
+}
+
+BOOLEAN DlpF5GetVolumeApprovalStateFlt(_In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                       _Out_opt_ PULONG OutPermission) {
+  PUSB_VOLUME_CONTEXT ctx = NULL;
+  if (!NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume,
+                                      (PFLT_CONTEXT *)&ctx)) ||
+      ctx == NULL) {
+    return FALSE;
+  }
+  BOOLEAN approved = DlpF5GetVolumeApprovalState(ctx, OutPermission);
+  FltReleaseContext(ctx);
+  return approved;
+}
+
+BOOLEAN DlpF5IsVolumeApproved(_In_opt_ PUSB_VOLUME_CONTEXT Ctx) {
+  return DlpF5GetVolumeApprovalState(Ctx, NULL);
+}
+
+BOOLEAN DlpF5IsVolumeApprovedFlt(_In_ PCFLT_RELATED_OBJECTS FltObjects) {
+  return DlpF5GetVolumeApprovalStateFlt(FltObjects, NULL);
+}
+
 // Admin mutations run at PASSIVE_LEVEL from FilterPort. Serialize them with
 // a kernel mutex, never hold the F5 spin lock while touching the Registry.
 // The in-memory policy is committed only after the A/B snapshot is flushed.
@@ -942,6 +1004,8 @@ static NTSTATUS DlpF5ApplyPersistentCommand(_In_ const DLP_F5_COMMAND *Command,
   next->ApprovalCount = g_DlpData.F5ApprovalCount;
   RtlCopyMemory(next->Approvals, g_DlpData.F5Approvals,
                 sizeof(next->Approvals));
+  RtlCopyMemory(next->Permissions, g_DlpData.F5Permissions,
+                sizeof(next->Permissions));
   KeReleaseSpinLock(&g_DlpData.F5PolicyLock, oldIrql);
 
   if (Command->ExpectedGeneration != 0 &&
@@ -951,24 +1015,35 @@ static NTSTATUS DlpF5ApplyPersistentCommand(_In_ const DLP_F5_COMMAND *Command,
   }
 
   switch (Command->Command) {
-  case DlpCmdF5Approve:
+  case DlpCmdF5Approve: {
+    ULONG perm = Command->Mode;
+    if (perm > DlpF5PermFull) {
+      perm = DlpF5PermReadWrite; // Mac dinh ReadWrite
+    }
     for (i = 0; i < next->ApprovalCount; ++i) {
       if (RtlCompareMemory(next->Approvals[i], Identity,
                            DLP_F5_ID_CHARS * sizeof(WCHAR)) ==
           DLP_F5_ID_CHARS * sizeof(WCHAR))
         break;
     }
-    if (i == next->ApprovalCount) {
+    if (i < next->ApprovalCount) {
+      if (next->Permissions[i] != perm) {
+        next->Permissions[i] = perm;
+        changed = TRUE;
+      }
+    } else {
       if (next->ApprovalCount >= DLP_F5_MAX_APPROVALS) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto Exit;
       }
       RtlCopyMemory(next->Approvals[next->ApprovalCount], Identity,
                     DLP_F5_ID_CHARS * sizeof(WCHAR));
+      next->Permissions[next->ApprovalCount] = perm;
       ++next->ApprovalCount;
       changed = TRUE;
     }
     break;
+  }
   case DlpCmdF5Revoke:
     for (i = 0; i < next->ApprovalCount; ++i) {
       if (RtlCompareMemory(next->Approvals[i], Identity,
@@ -977,7 +1052,9 @@ static NTSTATUS DlpF5ApplyPersistentCommand(_In_ const DLP_F5_COMMAND *Command,
         ULONG last = --next->ApprovalCount;
         RtlCopyMemory(next->Approvals[i], next->Approvals[last],
                       DLP_F5_ID_CHARS * sizeof(WCHAR));
+        next->Permissions[i] = next->Permissions[last];
         RtlZeroMemory(next->Approvals[last], DLP_F5_ID_CHARS * sizeof(WCHAR));
+        next->Permissions[last] = 0;
         changed = TRUE;
         break;
       }
@@ -1020,6 +1097,8 @@ static NTSTATUS DlpF5ApplyPersistentCommand(_In_ const DLP_F5_COMMAND *Command,
   g_DlpData.F5ApprovalCount = next->ApprovalCount;
   RtlCopyMemory(g_DlpData.F5Approvals, next->Approvals,
                 sizeof(next->Approvals));
+  RtlCopyMemory(g_DlpData.F5Permissions, next->Permissions,
+                sizeof(next->Permissions));
   InterlockedExchange(&g_DlpData.F5Mode, (LONG)next->Mode);
   KeReleaseSpinLock(&g_DlpData.F5PolicyLock, oldIrql);
 
@@ -1121,7 +1200,18 @@ DlpF5HandleCommand(_In_ const DLP_F5_COMMAND *Command,
   Reply->DeniedDecisions =
       InterlockedCompareExchange(&g_DlpData.F5DeniedDecisions, 0, 0);
   if (Reply->IdentityState == 2) {
-    Reply->Approved = DlpF5MatchesLocked(Reply->Identity);
+    ULONG perm = DlpF5PermReadOnly;
+    ULONG i;
+    for (i = 0; i < g_DlpData.F5ApprovalCount; ++i) {
+      if (RtlCompareMemory(g_DlpData.F5Approvals[i], Reply->Identity,
+                           DLP_F5_ID_CHARS * sizeof(WCHAR)) ==
+          DLP_F5_ID_CHARS * sizeof(WCHAR)) {
+        Reply->Approved = TRUE;
+        perm = g_DlpData.F5Permissions[i];
+        break;
+      }
+    }
+    Reply->Permission = (UCHAR)perm;
   }
   KeReleaseSpinLock(&g_DlpData.F5PolicyLock, oldIrql);
   return status;
