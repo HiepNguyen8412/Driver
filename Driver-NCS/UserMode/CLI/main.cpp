@@ -513,7 +513,7 @@ static bool SendF5Command(DLP_F5_COMMAND &cmd) {
   std::cout << "F5 audit decisions=" << reply.AuditDecisions
             << " denied decisions=" << reply.DeniedDecisions
             << " (callback counts, not durable event log)\n";
-  if (cmd.Command == DlpCmdF5InspectVolume) {
+  if (cmd.Command == DlpCmdF5InspectVolume || cmd.Command == DlpCmdF5RetryVolume) {
     std::cout << "Volume origin=" << reply.Origin
               << " identity-state=" << reply.IdentityState
               << " approved=" << (reply.Approved ? "YES" : "NO") << "\n";
@@ -532,7 +532,8 @@ static bool RunF5Cli(int argc, char *argv[]) {
   DLP_F5_COMMAND cmd = {};
   if (argc == 3 && _stricmp(argv[2], "status") == 0) {
     cmd.Command = DlpCmdF5Query;
-  } else if (argc == 4 && _stricmp(argv[2], "inspect") == 0) {
+  } else if (argc == 4 && (_stricmp(argv[2], "inspect") == 0 ||
+                           _stricmp(argv[2], "retry") == 0)) {
     WCHAR driveName[4] = {};
     WCHAR target[128] = {};
     if (!TryResolveDriveVolume(argv[3], driveName, target) ||
@@ -541,7 +542,8 @@ static bool RunF5Cli(int argc, char *argv[]) {
       return false;
     }
     wcscpy_s(cmd.VolumeDeviceName, _countof(cmd.VolumeDeviceName), target);
-    cmd.Command = DlpCmdF5InspectVolume;
+    cmd.Command = (_stricmp(argv[2], "retry") == 0) ? DlpCmdF5RetryVolume
+                                                    : DlpCmdF5InspectVolume;
   } else if (argc == 4 &&
              (_stricmp(argv[2], "approve") == 0 ||
               _stricmp(argv[2], "revoke") == 0)) {
@@ -574,7 +576,7 @@ static bool RunF5Cli(int argc, char *argv[]) {
       return false;
     }
   } else {
-    std::cout << "Usage: DlpCli.exe f5 [status | inspect E: | "
+    std::cout << "Usage: DlpCli.exe f5 [status | inspect E: | retry E: | "
                  "approve <PnP-ID> | revoke <PnP-ID> | "
                  "mode disabled|audit|enforce --vm]\n";
     return false;

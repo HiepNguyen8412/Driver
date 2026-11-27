@@ -60,7 +60,8 @@ typedef enum _DLP_VOLUME_TYPE {
   ((DLP_VOLUME_TYPE)((state64) & DLP_VOL_TYPE_MASK))
 #define DLP_EXTRACT_ENABLED(state64) (((state64) & DLP_VOL_PROT_ENABLED) != 0)
 
-// Atomic 64-bit snapshot of global F1 policy: Generation (high 32) + Enable (bit 0)
+// Atomic 64-bit snapshot of global F1 policy: Generation (high 32) + Enable
+// (bit 0)
 #define DLP_PACK_GLOBAL_POLICY(enabled, gen)                                   \
   ((LONG64)(((ULONG64)(ULONG)(gen) << 32) | ((enabled) ? 1ULL : 0ULL)))
 #define DLP_GLOBAL_EXTRACT_GEN(state64) ((LONG)((state64) >> 32))
@@ -91,8 +92,9 @@ typedef struct _USB_VOLUME_CONTEXT {
                                        // loại, 0 = Không
   volatile LONG ClassificationRetries; // Số lần thử IOCTL thất bại (giới hạn
                                        // tối đa 3 lần để tránh lặp vô hạn)
-  volatile ULONG BusType; // STORAGE_BUS_TYPE (BusTypeUsb = 7, etc.)
-  volatile LONG IsRemovableMedia; // 1 = FILE_REMOVABLE_MEDIA detected non-blockingly, 0 = otherwise
+  volatile ULONG BusType;         // STORAGE_BUS_TYPE (BusTypeUsb = 7, etc.)
+  volatile LONG IsRemovableMedia; // 1 = FILE_REMOVABLE_MEDIA detected
+                                  // non-blockingly, 0 = otherwise
   // Feature 5: origin/identity gắn với incarnation (volume context) này.
   // Identity được ghi một lần trong worker, công bố bằng InterlockedExchange.
   volatile LONG F5Origin;
@@ -144,7 +146,8 @@ typedef struct _DLP_GLOBAL_DATA {
       PolicyGeneration; // Bộ đếm thế hệ chính sách (Generation Counter) để phát
                         // hiện race condition khi hot-plug
   DECLSPEC_ALIGN(8)
-  volatile LONG64 GlobalPolicyState; // Snapshot 64-bit nguyên tử: Gen (high 32) | Enable (bit 0)
+  volatile LONG64 GlobalPolicyState; // Snapshot 64-bit nguyên tử: Gen (high 32)
+                                     // | Enable (bit 0)
   KMUTEX PolicyMutex; // Kernel Mutex tuần tự hóa toàn bộ tiến trình cập nhật
                       // policy ở PASSIVE_LEVEL (không nâng IRQL lên APC_LEVEL)
 
@@ -246,8 +249,7 @@ DlpPreRead(_Inout_ PFLT_CALLBACK_DATA Data,
 
 FLT_PREOP_CALLBACK_STATUS
 DlpPreAcquireForSectionSynchronization(
-    _Inout_ PFLT_CALLBACK_DATA Data,
-    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
     _Flt_CompletionContext_Outptr_ PVOID *CompletionContext);
 
 // F5: nhận diện và kiểm soát độc lập với trạng thái F1/F2.
@@ -261,7 +263,7 @@ VOID DlpF5ClassifyInWorker(_Inout_ PUSB_VOLUME_CONTEXT Ctx,
                            _In_ STORAGE_BUS_TYPE BusType,
                            _In_ DLP_VOLUME_TYPE ExistingType);
 BOOLEAN DlpF5ShouldDeny(_In_ PFLT_CALLBACK_DATA Data,
-                         _In_ PCFLT_RELATED_OBJECTS FltObjects);
+                        _In_ PCFLT_RELATED_OBJECTS FltObjects);
 BOOLEAN DlpF5ShouldVetoBypass(_In_ PCFLT_RELATED_OBJECTS FltObjects);
 NTSTATUS DlpF5HandleCommand(_In_ const DLP_F5_COMMAND *Command,
                             _Out_ DLP_F5_REPLY *Reply);

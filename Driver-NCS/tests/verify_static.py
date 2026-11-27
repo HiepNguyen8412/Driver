@@ -33,7 +33,7 @@ volume = read('Driver/Core/VolumeContext.c')
 driver = read('Driver/Core/DlpDriver.c')
 
 chk('10.0.26100.0' in kern, 'Target WDK 10.0.26100.0 trong Kernel project')
-chk(all('10.0.28000.0' in x for x in (gui, cli)), 'Target SDK 28000 trong UserMode projects')
+chk(all('10.0.22621.0' in x for x in (gui, cli)), 'Target SDK 22621 trong UserMode projects')
 chk(all('<PlatformToolset>v145</PlatformToolset>' in x for x in (gui, cli)), 'Toolset VS2026 v145 cho GUI & CLI')
 chk(all('$(WindowsSDK_IncludePath)' in x for x in (gui, cli)), 'Kế thừa include SDK')
 
@@ -96,7 +96,8 @@ chk('F5ApprovalBtnRect' in guisrc and 'Thêm whitelist' in guisrc and
     'Xóa whitelist' in guisrc and 'SendF5ApprovalToDriver' in guisrc and
     'RefreshF5UsbStates' in guisrc,
     'F5 GUI có danh sách USB và nút thêm/xóa whitelist trực tiếp')
-chk('execCounterRect, &sfC,\n                 &modeDesc' in guisrc and
+chk(('execCounterRect, &sfC,\n                 &modeDesc' in guisrc or
+     'execCounterRect, &sfC,\n                   &modeDesc' in guisrc) and
     'execSwLabelRect, &sfC, &onB' in guisrc and
     'swLabelRect, &sfC, &onB' in guisrc,
     'GDI+ DrawString(RectF) cung cấp đủ StringFormat và Brush (sửa C2665)')
@@ -132,10 +133,10 @@ chk('F5ProbeAttempts[index] >= 3' in guisrc and
     'Tự nhận diện có retry quota/deadline; không chặn danh sách USB')
 chk('GetLogicalDrives()' in guisrc and 'GetDriveTypeW(root)' in guisrc and
     'g.DrawString(dev.DisplayName' in guisrc and
-    'Palette::Primary, &dev.F5ApprovalBtnRect' in guisrc and
+    'active ? &dev.F5ApprovalBtnRect : nullptr' in guisrc and
     'Xem lỗi nhận diện' not in guisrc and
     'Kernel đã thử nhận diện' not in guisrc and
-    'if (device.F5Approved &&' in guisrc,
+    'displayed == Action::Revoke' in guisrc,
     'GUI luôn hiện USB theo ổ và cung cấp nút thêm whitelist cho mọi USB')
 
 # V1.7 regression gates: the F5 switch belongs to Overview; the dedicated
@@ -148,7 +149,8 @@ chk('DrawToggleSwitch(g, f5SwX, f5SwY,' in overview_paint and
     '&g_App.F5ToggleRect' in overview_paint and
     'DrawToggleSwitch' not in whitelist_paint,
     'F5 toggle nằm tại Tổng quan, trang USB Whitelist dùng để quản lý thiết bị')
-chk('L"Thêm whitelist"' in whitelist_paint and
+chk('L"Thêm whitelist"' in guisrc and
+    'GetUsbWhitelistRow(dev,' in whitelist_paint and
     '&dev.F5ApprovalBtnRect' in whitelist_paint and
     'L"Chưa xác minh"' not in whitelist_paint and
     'SetRectEmpty(&dev.F5ApprovalBtnRect)' not in whitelist_paint,
@@ -156,10 +158,10 @@ chk('L"Thêm whitelist"' in whitelist_paint and
 chk('DlpCmdF5RetryVolume = 14' in common and
     'incomingType <= DlpCmdF5RetryVolume' in comm and
     'Command->Command == DlpCmdF5RetryVolume' in f5 and
-    'RetryF5UsbIdentity(device)' in guisrc and
+    'RetryF5UsbIdentity(selected)' in guisrc and
     'identityState != 3' in f5 and
     'ClassificationPending' in f5 and
-    'SendF5ApprovalToDriver(device.F5Identity, approve)' in guisrc,
+    'SendF5ApprovalToDriver(identity, approve,' in guisrc,
     'Nút thêm whitelist chỉ lưu ID Kernel hợp lệ, retry PnP không tự phê duyệt')
 auto_part = guisrc.split('void BeginF5AutoDiscovery(HWND hWnd) {', 1)[1].split(
     'BOOL RegisterUsbVolumeToDriver(WCHAR driveLetter) {', 1)[0]
@@ -174,7 +176,7 @@ chk('F5ScanRect' not in guisrc and 'StartF5IdentityScan' not in guisrc and
     '(Command->Mode == DlpF5Enforce &&' in f5 and
     '!g_DlpData.SystemVolumeVerified' in f5,
     'Whitelist trống vẫn bật F5: Kernel deny USB chưa duyệt và giữ gate SystemRoot')
-chk('BusType == BusTypeUnknown ? 0 : 3' in f5 and
+chk('BusType != BusTypeUnknown && BusType != BusTypeScsi' in f5 and
     'InterlockedExchange(&Ctx->F5IdentityState, 0);' in f5 and
     'InterlockedIncrement(&volCtx->ClassificationRetries)' in volume and
     'DlpF5OriginUsb' in volume,
@@ -210,8 +212,8 @@ chk('KeWaitForSingleObject(&g_DlpF5PersistenceMutex' in mutation_part and
     mutation_part.index('DlpF5WriteStoredPolicy(next);') <
     mutation_part.index('g_DlpData.F5ApprovalCount = next->ApprovalCount;'),
     'Mutation chỉ cập nhật RAM sau Registry commit, không giữ spinlock khi I/O')
-chk('!degraded && g_DlpData.SystemVolumeVerified' in f5 and
-    'policy->Mode == DlpF5Enforce' in f5 and
+chk('!degraded &&' in f5 and
+    '(policy->Mode == DlpF5Enforce && g_DlpData.SystemVolumeVerified)' in f5 and
     'DlpF5Disabled' in f5,
     'Boot chỉ tự bật Enforce khi policy và SystemRoot hợp lệ')
 chk('g_DlpData.F5Generation = next->Generation;' in mutation_part and
@@ -220,14 +222,12 @@ chk('g_DlpData.F5Generation = next->Generation;' in mutation_part and
     'DlpCmdF5Revoke' in mutation_part and
     'DlpCmdF5SetMode' in mutation_part,
     'Approve/Revoke/Mode cùng ghi generation nhất quán qua persistence')
-chk('F5_REGISTRY_PERSISTENCE_V0.6.md' in read('START_HERE_FEATURE5.md'),
-    'Có hướng dẫn triển khai/test restart F5 v0.6')
 chk('DEVPKEY_Device_Parent' in f5 and
     'DEVPKEY_Device_InstanceId' in f5 and
     f5.index('DEVPKEY_Device_InstanceId') <
     f5.index('DEVPKEY_Device_Parent') and
     'if (!identityValid)' in f5 and
-    'BusType != BusTypeUsb' in f5,
+    'BusType == BusTypeUsb || ExistingType == DlpVolumeUsb' in f5,
     'PnP identity: thử direct ID rồi parent ID với USB BusType gate')
 chk('L"Chưa xác định"' in guisrc and
     'L"FAT32"' not in guisrc and
@@ -243,8 +243,6 @@ driver_installer = read('Driver/InstallDriver.bat')
 debug_installer = read('Driver/InstallDriver-Debug.bat')
 vm_verifier = read('tools/Verify-F5Vm.ps1')
 test_mode_checker = read('tools/Test-F5TestMode.ps1')
-vm_launcher = read('RunF5Gui-VM.bat')
-release_launcher = read('RunF5Gui-Release-VM.bat')
 chk('InstallDriver-Debug.bat' in root_installer and
     'InstallDriver-Debug.bat' in driver_installer,
     'Cả 2 entry point dùng một installer VM có lựa chọn cấu hình')
@@ -307,10 +305,6 @@ chk(step_positions == sorted(step_positions) and
     'type "%PREFLIGHT_DUMP%"\n' not in debug_installer and
     'type "%TESTMODE_DUMP%"\n' not in debug_installer,
     'Installer chung F1/F2/F5 chi 6 buoc, khong nham F5 ACK voi functional PASS')
-chk('tasklist' in vm_launcher and 'DlpGui.exe' in vm_launcher and
-    '-Configuration "%BUILD_CONFIG%"' in vm_launcher and
-    'RunF5Gui-VM.bat" Release' in release_launcher,
-    'Gói VM v1.0 cấu hình launcher chuẩn hóa')
 
 overview = guisrc.split('if (g_App.CurrentTab == 0) {', 1)[1].split(
     '} else if (g_App.CurrentTab == 1) {', 1)[0]

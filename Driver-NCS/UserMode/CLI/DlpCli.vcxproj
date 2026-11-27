@@ -15,8 +15,8 @@
     <ProjectGuid>{4A1D8F21-729B-4B38-8B92-1C283E4C027E}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <RootNamespace>DlpCli</RootNamespace>
-    <!-- Không tự đoán SDK đã cài: dùng cùng build với WDK 28000. -->
-    <WindowsTargetPlatformVersion>10.0.28000.0</WindowsTargetPlatformVersion>
+    <!-- Retarget sang Windows 11 SDK 10.0.22621.0 da cai tren may. -->
+    <WindowsTargetPlatformVersion>10.0.22621.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">

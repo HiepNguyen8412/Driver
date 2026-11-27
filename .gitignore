@@ -1,5 +1,7 @@
 # Visual Studio temporary files & caches
 .vs/
+.cache/
+compile_commands.json
 **/[Bb]in/
 **/[Oo]bj/
 **/*.VC.db
