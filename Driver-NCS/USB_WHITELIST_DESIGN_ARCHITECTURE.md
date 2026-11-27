@@ -99,8 +99,10 @@ Hệ thống tuân thủ nghiêm ngặt 2 sơ đồ kiến trúc điều phối 
 #### A. Sơ Đồ 1: Tổng Quan Pipeline Đa Tính Năng & Feature 5 Whitelist Gatekeeper
 
 Sơ đồ thể hiện luồng quản trị chính sách từ Service / Registry vào Kernel Cache và quy trình kiểm soát truy cập đa tầng (Multi-Gate Pipeline):
-1. **Cổng 1 (Feature 5 Gatekeeper):** Nếu là thiết bị USB và chưa được phê duyệt (`ApprovalState != DlpApprovalAllowed`) trong chế độ `Enforcing`, lập tức thực thi **Fail-Closed: Chặn dữ liệu (`STATUS_ACCESS_DENIED`)**.
-2. **Cổng 2 (Feature 1 DLP Read-Only) & Cổng 3 (Feature 2 Exec Control):** Khi thiết bị USB được phê duyệt (Approved) tại Cổng 1, luồng I/O **bắt buộc phải tiếp tục đi xuống** để kiểm tra chính sách chặn ghi (Read-Only) và chặn thực thi (Execution Control). Tuyệt đối không được return sớm (Early Return Allow)!
+1. **Cổng 1 (Feature 5 Gatekeeper):** Nếu là thiết bị USB và chưa được phê duyệt (`ApprovalState != DlpApprovalAllowed`) trong chế độ `Enforcing`, lập tức thực thi **Fail-Closed: Chặn toàn bộ truy cập (`STATUS_ACCESS_DENIED`)**. Trong chế độ `Audit`, ghi nhận kiểm toán và chuyển tiếp xuống Cổng 2 và Cổng 3.
+2. **Cổng 2 (Feature 1 DLP Read-Only) & Cổng 3 (Feature 2 Exec Control) - Trusted USB Exemption:**
+   - **Thiết bị USB đã được phê duyệt (Approved - Trusted USB):** Khi thiết bị USB nằm trong Feature 5 Whitelist, thiết bị được tin cậy và **miễn trừ hoàn toàn** khỏi chế độ Chống ghi (Read-Only) của Feature 1 và Chặn thực thi nhị phân PE / Script Host của Feature 2. Người dùng được toàn quyền đọc, ghi, và khởi chạy ứng dụng/kịch bản bình thường trên USB đã duyệt.
+   - **Thiết bị USB chưa được phê duyệt (Non-Approved USB):** Nếu lọt qua Cổng 1 (trong chế độ `Audit` hoặc khi F5 `Disabled`), thiết bị tiếp tục chịu sự kiểm soát nghiêm ngặt của Feature 1 (chặn ghi, sửa, xóa với `STATUS_MEDIA_WRITE_PROTECTED`) và Feature 2 (chặn tạo tiến trình và Script Host với `STATUS_ACCESS_DENIED`).
 
 ```mermaid
 flowchart TD
@@ -121,11 +123,12 @@ flowchart TD
 
     subgraph MultiGateEvaluation ["Thực thi Chính sách Đa tầng"]
         IdentityCheck --> IsApproved{"APPROVED?"}
-        IsApproved -->|Không| FailClosedBlock1["Fail-Closed: chặn dữ liệu (STATUS_ACCESS_DENIED)"]
-        IsApproved -->|Có| CheckFeat14["Kiểm tra Feature 1 - 4 (Read-Only & Exec-Control)"]
+        IsApproved -->|Không & Enforce| FailClosedBlock1["Fail-Closed: chặn dữ liệu (STATUS_ACCESS_DENIED)"]
+        IsApproved -->|Không & Audit/Off| CheckFeat14["Kiểm tra Feature 1 & 2 (Read-Only & Exec-Control)"]
+        IsApproved -->|Có: Trusted USB| AllowIO["Allow: Đọc, Ghi & Thực thi bình thường"]
         CheckFeat14 --> HasBlockPolicy{"Có chính sách chặn?"}
-        HasBlockPolicy -->|Có| FailClosedBlock2["Fail-Closed: chặn dữ liệu (Write Protect / Access Denied)"]
-        HasBlockPolicy -->|Không| AllowIO["Allow (FLT_PREOP_SUCCESS_NO_CALLBACK)"]
+        HasBlockPolicy -->|Có| FailClosedBlock2["Fail-Closed: chặn ghi (Write Protect) hoặc chặn exec (Access Denied)"]
+        HasBlockPolicy -->|Không| AllowIO
     end
 ```
 

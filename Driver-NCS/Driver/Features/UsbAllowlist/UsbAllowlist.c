@@ -907,6 +907,37 @@ BOOLEAN DlpF5ShouldVetoBypass(_In_ PCFLT_RELATED_OBJECTS FltObjects) {
          origin != DlpF5OriginVerifiedInternal;
 }
 
+BOOLEAN DlpF5IsVolumeApproved(_In_opt_ PUSB_VOLUME_CONTEXT Ctx) {
+  if (Ctx == NULL) {
+    return FALSE;
+  }
+  if (!DlpF5IsEnabled()) {
+    return FALSE;
+  }
+  LONG origin = InterlockedCompareExchange(&Ctx->F5Origin, 0, 0);
+  LONG identityState = InterlockedCompareExchange(&Ctx->F5IdentityState, 0, 0);
+  if (origin != DlpF5OriginUsb || identityState != 2) {
+    return FALSE;
+  }
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&g_DlpData.F5PolicyLock, &oldIrql);
+  BOOLEAN approved = DlpF5MatchesLocked(Ctx->F5Identity);
+  KeReleaseSpinLock(&g_DlpData.F5PolicyLock, oldIrql);
+  return approved;
+}
+
+BOOLEAN DlpF5IsVolumeApprovedFlt(_In_ PCFLT_RELATED_OBJECTS FltObjects) {
+  PUSB_VOLUME_CONTEXT ctx = NULL;
+  if (!NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume,
+                                      (PFLT_CONTEXT *)&ctx)) ||
+      ctx == NULL) {
+    return FALSE;
+  }
+  BOOLEAN approved = DlpF5IsVolumeApproved(ctx);
+  FltReleaseContext(ctx);
+  return approved;
+}
+
 // Admin mutations run at PASSIVE_LEVEL from FilterPort. Serialize them with
 // a kernel mutex, never hold the F5 spin lock while touching the Registry.
 // The in-memory policy is committed only after the A/B snapshot is flushed.

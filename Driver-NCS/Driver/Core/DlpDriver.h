@@ -265,6 +265,8 @@ VOID DlpF5ClassifyInWorker(_Inout_ PUSB_VOLUME_CONTEXT Ctx,
 BOOLEAN DlpF5ShouldDeny(_In_ PFLT_CALLBACK_DATA Data,
                         _In_ PCFLT_RELATED_OBJECTS FltObjects);
 BOOLEAN DlpF5ShouldVetoBypass(_In_ PCFLT_RELATED_OBJECTS FltObjects);
+BOOLEAN DlpF5IsVolumeApproved(_In_opt_ PUSB_VOLUME_CONTEXT Ctx);
+BOOLEAN DlpF5IsVolumeApprovedFlt(_In_ PCFLT_RELATED_OBJECTS FltObjects);
 NTSTATUS DlpF5HandleCommand(_In_ const DLP_F5_COMMAND *Command,
                             _Out_ DLP_F5_REPLY *Reply);
 

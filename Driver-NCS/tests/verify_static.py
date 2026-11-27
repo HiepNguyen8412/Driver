@@ -54,6 +54,9 @@ chk('DlpCmdQueryGlobalPolicy = 8' in common and 'case DlpCmdQueryGlobalPolicy:' 
 chk('wcsncpy_s(cmd.VolumeDeviceName' not in clisrc, 'CLI không còn copy volume thiếu kiểm tra')
 chk('RtlPrefixUnicodeString' in execsrc, 'Feature 2 PE Guard so sánh prefix với RtlPrefixUnicodeString')
 chk('DlpScriptHostGuardPreCreate' in flt, 'Hook ScriptHostGuard được kết nối vào FileFilter.c')
+chk('DlpF5IsVolumeApproved' in flt and 'DlpF5IsVolumeApproved' in execsrc and
+    'DlpF5IsVolumeApproved' in scriptguard and 'DlpF5IsVolumeApproved' in f5,
+    'Feature 5 Approved USB được miễn trừ (Trusted USB) khỏi F1 và F2')
 chk('DlpPreCreate' in flt and 'DlpPreWrite' in flt and 'DlpPreSetInformation' in flt,
     'Callback Feature 1 vẫn hiện diện đầy đủ')
 chk('DlpPostCreate' not in flt and 'DlpF5ShouldDeny' in flt,
