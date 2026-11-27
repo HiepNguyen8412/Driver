@@ -46,6 +46,18 @@ const Color Sidebar(255, 24, 36, 58);
 const Color SidebarHover(255, 39, 55, 81);
 const Color SidebarText(255, 229, 235, 243);
 const Color SidebarMuted(255, 178, 190, 207);
+
+const Color PermReadOnlyBg(255, 238, 242, 255);
+const Color PermReadOnlyBorder(255, 99, 102, 241);
+const Color PermReadOnlyText(255, 67, 56, 202);
+
+const Color PermReadWriteBg(255, 236, 253, 245);
+const Color PermReadWriteBorder(255, 16, 185, 129);
+const Color PermReadWriteText(255, 5, 150, 105);
+
+const Color PermFullBg(255, 254, 243, 199);
+const Color PermFullBorder(255, 245, 158, 11);
+const Color PermFullText(255, 180, 83, 9);
 } // namespace Palette
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -2032,6 +2044,57 @@ void DrawModernButton(Graphics &g, int x, int y, int w, int h,
 }
 
 //
+// VẼ HUY HIỆU PHÂN QUYỀN USB WHITELIST (PERMISSION BADGE)
+//
+void DrawPermissionBadge(Graphics &g, int x, int y, ULONG perm, BOOL approved) {
+  Font badgeFont(L"Segoe UI", 9, FontStyleBold, UnitPixel);
+  StringFormat sf;
+  sf.SetAlignment(StringAlignmentCenter);
+  sf.SetLineAlignment(StringAlignmentCenter);
+
+  if (!approved) {
+    int w = 92;
+    int h = 20;
+    SolidBrush bg(Palette::SurfaceSubtle);
+    Pen pen(Palette::Border, 1.0f);
+    DrawRoundedRect(g, &bg, &pen, x, y, w, h, 4);
+    SolidBrush txt(Palette::TextMuted);
+    RectF rf((REAL)x, (REAL)y, (REAL)w, (REAL)h);
+    g.DrawString(L"CHƯA DUYỆT", -1, &badgeFont, rf, &sf, &txt);
+    return;
+  }
+
+  if (perm == DlpF5PermReadWrite) {
+    int w = 158;
+    int h = 20;
+    SolidBrush bg(Palette::PermReadWriteBg);
+    Pen pen(Palette::PermReadWriteBorder, 1.2f);
+    DrawRoundedRect(g, &bg, &pen, x, y, w, h, 4);
+    SolidBrush txt(Palette::PermReadWriteText);
+    RectF rf((REAL)x, (REAL)y, (REAL)w, (REAL)h);
+    g.DrawString(L"✓ ĐỌC & GHI (VĂN PHÒNG)", -1, &badgeFont, rf, &sf, &txt);
+  } else if (perm == DlpF5PermFull) {
+    int w = 158;
+    int h = 20;
+    SolidBrush bg(Palette::PermFullBg);
+    Pen pen(Palette::PermFullBorder, 1.2f);
+    DrawRoundedRect(g, &bg, &pen, x, y, w, h, 4);
+    SolidBrush txt(Palette::PermFullText);
+    RectF rf((REAL)x, (REAL)y, (REAL)w, (REAL)h);
+    g.DrawString(L"★ TOÀN QUYỀN (IT ADMIN)", -1, &badgeFont, rf, &sf, &txt);
+  } else {
+    int w = 138;
+    int h = 20;
+    SolidBrush bg(Palette::PermReadOnlyBg);
+    Pen pen(Palette::PermReadOnlyBorder, 1.2f);
+    DrawRoundedRect(g, &bg, &pen, x, y, w, h, 4);
+    SolidBrush txt(Palette::PermReadOnlyText);
+    RectF rf((REAL)x, (REAL)y, (REAL)w, (REAL)h);
+    g.DrawString(L"👁 CHỈ ĐỌC (READ-ONLY)", -1, &badgeFont, rf, &sf, &txt);
+  }
+}
+
+//
 // VẼ GIAO DIỆN CHÍNH (ONPAINT)
 //
 void OnPaint(HWND hWnd) {
@@ -2484,7 +2547,13 @@ void OnPaint(HWND hWnd) {
           const WCHAR *usbPolicy =
               !g_App.bConnected ? L"CHƯA XÁC NHẬN"
               : (f5Known && g_App.F5Mode == DlpF5Enforce)
-                  ? (dev.F5Approved ? L"ĐÃ DUYỆT" : L"CHƯA DUYỆT")
+                  ? (dev.F5Approved
+                         ? (dev.F5Permission == DlpF5PermReadWrite
+                                ? L"ĐÃ DUYỆT: ĐỌC/GHI"
+                                : (dev.F5Permission == DlpF5PermFull
+                                       ? L"ĐÃ DUYỆT: TOÀN QUYỀN"
+                                       : L"ĐÃ DUYỆT: CHỈ ĐỌC"))
+                         : L"CHƯA DUYỆT")
                   : (!g_App.F1PolicyKnown
                          ? L"CHƯA RÕ"
                          : (g_App.MasterDlpEnabled ? L"CHỐNG GHI: ON"
@@ -2493,8 +2562,13 @@ void OnPaint(HWND hWnd) {
               !g_App.bConnected
                   ? Palette::WarningSoft
                   : ((f5Known && g_App.F5Mode == DlpF5Enforce)
-                         ? (dev.F5Approved ? Palette::SuccessSoft
-                                           : Palette::DangerSoft)
+                         ? (dev.F5Approved
+                                ? (dev.F5Permission == DlpF5PermFull
+                                       ? Palette::PermFullBg
+                                       : (dev.F5Permission == DlpF5PermReadWrite
+                                              ? Palette::PermReadWriteBg
+                                              : Palette::PermReadOnlyBg))
+                                : Palette::DangerSoft)
                          : (!g_App.F1PolicyKnown
                                 ? Palette::WarningSoft
                                 : (g_App.MasterDlpEnabled
@@ -2504,18 +2578,24 @@ void OnPaint(HWND hWnd) {
               !g_App.bConnected
                   ? Palette::Warning
                   : ((f5Known && g_App.F5Mode == DlpF5Enforce)
-                         ? (dev.F5Approved ? Palette::Success : Palette::Danger)
+                         ? (dev.F5Approved
+                                ? (dev.F5Permission == DlpF5PermFull
+                                       ? Palette::PermFullText
+                                       : (dev.F5Permission == DlpF5PermReadWrite
+                                              ? Palette::PermReadWriteText
+                                              : Palette::PermReadOnlyText))
+                                : Palette::Danger)
                          : (!g_App.F1PolicyKnown ? Palette::Warning
                                                  : (g_App.MasterDlpEnabled
                                                         ? Palette::Success
                                                         : Palette::TextMuted)));
           // Trang Tong quan chi xem thiet bi va mo Explorer.
           SetRectEmpty(&dev.F5ApprovalBtnRect);
-          DrawModernButton(g, marginX + contentW - 140, curY + 23, 124, 28,
+          DrawModernButton(g, marginX + contentW - 165, curY + 23, 148, 28,
                            usbPolicy, policyBg, policyBg, policyFg, NULL);
-          DrawModernButton(g, marginX + contentW - 295, curY + 23, 142, 28,
+          DrawModernButton(g, marginX + contentW - 315, curY + 23, 140, 28,
                            L"Mở USB (Explorer)", Palette::PrimarySoft,
-                           Palette::Primary, Palette::Primary,
+                           Palette::Border, Palette::Primary,
                            &dev.OpenBtnRect);
 
           curY += cardStep;
@@ -2664,30 +2744,69 @@ void OnPaint(HWND hWnd) {
         const int endIndex = min(startIndex + 4, g_App.UsbCount);
         for (int i = startIndex; i < endIndex; ++i) {
           UsbDeviceInfo &dev = g_App.UsbList[i];
-          const int rowH = 74;
+          const int rowH = 82;
           SolidBrush rowBg(Palette::Surface);
           Pen rowBorder(dev.F5Approved ? Palette::Success : Palette::Border,
-                        1.0f);
+                        1.2f);
           DrawRoundedRect(g, &rowBg, &rowBorder, marginX, curY, contentW, rowH,
-                          9);
-          DrawUsbIcon(g, marginX + 16, curY + 14, 45, dev.F5Approved);
-          RectF nameRect((REAL)(marginX + 76), (REAL)(curY + 11),
-                         (REAL)max(120, contentW - 404), 22.0f);
+                          10);
+          DrawUsbIcon(g, marginX + 16, curY + 18, 46, dev.F5Approved);
+          RectF nameRect((REAL)(marginX + 76), (REAL)(curY + 10),
+                         (REAL)max(120, contentW - 404), 20.0f);
           g.DrawString(dev.DisplayName, -1, &cardTitleFont, nameRect,
                        &clipEllipsis, &textWhite);
           const auto row =
               GetUsbWhitelistRow(dev, f5Known, g_App.F5DiscoveryTimedOut);
+
+          // Huy hiệu phân quyền và trạng thái
+          DrawPermissionBadge(g, marginX + 76, curY + 32, dev.F5Permission, dev.F5Approved);
+          const int badgeW = dev.F5Approved
+                                 ? (dev.F5Permission == DlpF5PermReadOnly ? 144 : 164)
+                                 : 98;
           g.DrawString(row.status, -1, &subFont,
-                       PointF((REAL)(marginX + 76), (REAL)(curY + 36)),
+                       PointF((REAL)(marginX + 76 + badgeW), (REAL)(curY + 34)),
                        &f5Text);
+
+          // Thông tin dung lượng và định dạng
+          if (dev.TotalBytes != 0) {
+            DrawStorageBar(g, marginX + 76, curY + 58, 140, 5, dev.TotalBytes,
+                           dev.FreeBytes);
+            double usedGB = (double)(dev.TotalBytes - dev.FreeBytes) /
+                            (1024.0 * 1024.0 * 1024.0);
+            double totalGB =
+                (double)dev.TotalBytes / (1024.0 * 1024.0 * 1024.0);
+            WCHAR capBuf[96];
+            StringCchPrintfW(capBuf, ARRAYSIZE(capBuf),
+                             L"Dùng %.1f / %.1f GB • %s", usedGB, totalGB,
+                             dev.FileSystem);
+            Font capFont(L"Segoe UI", 9, FontStyleRegular, UnitPixel);
+            g.DrawString(capBuf, -1, &capFont,
+                         PointF((REAL)(marginX + 224), (REAL)(curY + 54)),
+                         &f5Text);
+          } else {
+            Font capFont(L"Segoe UI", 9, FontStyleRegular, UnitPixel);
+            g.DrawString(L"Chưa xác định dung lượng", -1, &capFont,
+                         PointF((REAL)(marginX + 76), (REAL)(curY + 54)),
+                         &f5Text);
+          }
+
           const bool active = row.action != UsbWhitelistAction::Wait;
+          const Color btnBg = active
+                                  ? (dev.F5Approved ? Palette::PrimarySoft
+                                                    : Palette::SuccessSoft)
+                                  : Palette::SurfaceSubtle;
+          const Color btnBorder = active ? (dev.F5Approved ? Palette::Primary
+                                                           : Palette::Success)
+                                         : Palette::Border;
+          const Color btnFg = active ? (dev.F5Approved ? Palette::Primary
+                                                       : Palette::Success)
+                                     : Palette::TextMuted;
           DrawModernButton(
-              g, marginX + contentW - 316, curY + 22, 145, 29, row.button,
-              active ? Palette::PrimarySoft : Palette::SurfaceSubtle,
-              Palette::Border, active ? Palette::Primary : Palette::TextMuted,
+              g, marginX + contentW - 316, curY + 26, 145, 30, row.button,
+              btnBg, btnBorder, btnFg,
               active ? &dev.F5ApprovalBtnRect : nullptr);
-          DrawModernButton(g, marginX + contentW - 157, curY + 22, 140, 29,
-                           L"Mở USB", Palette::PrimarySoft, Palette::Primary,
+          DrawModernButton(g, marginX + contentW - 157, curY + 26, 140, 30,
+                           L"Mở USB", Palette::PrimarySoft, Palette::Border,
                            Palette::Primary, &dev.OpenBtnRect);
           curY += rowH + 8;
         }
@@ -2824,6 +2943,30 @@ void OnPaint(HWND hWnd) {
 
       curY += execCardH + 10;
 
+      // Card 2c: Phân quyền chi tiết USB Whitelist (Feature 5)
+      int permCardH = 104;
+      SolidBrush permBg(Palette::Surface);
+      Pen permPen(Palette::PermReadWriteBorder, 1.2f);
+      DrawRoundedRect(g, &permBg, &permPen, marginX, curY, contentW, permCardH, 8);
+
+      SolidBrush permTitle(Palette::Success);
+      g.DrawString(L"CHÍNH SÁCH PHÂN QUYỀN USB WHITELIST (FEATURE 5 GRANULAR PERMISSIONS)",
+                   -1, &cardTitleFont,
+                   PointF((REAL)(marginX + 18), (REAL)(curY + 10)), &permTitle);
+
+      SolidBrush permBody(Palette::TextSecondary);
+      g.DrawString(
+          L"• Quyền Chỉ đọc (Read-Only): Cho phép mount ổ đĩa USB; F1 Chống ghi và F2 Chặn thực thi vẫn bảo vệ tối đa.",
+          -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 34)), &permBody);
+      g.DrawString(
+          L"• Quyền Đọc & Ghi (Read-Write) [Khuyên dùng]: Cho phép lưu và sửa file văn phòng; F2 VẪN CHẶN file thực thi và script chống mã độc.",
+          -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 54)), &permBody);
+      g.DrawString(
+          L"• Quyền Toàn quyền (Full Access): Dành riêng cho IT / Quản trị viên, miễn trừ kiểm soát F1 & F2 để cài đặt và chạy phần mềm.",
+          -1, &subFont, PointF((REAL)(marginX + 18), (REAL)(curY + 74)), &permBody);
+
+      curY += permCardH + 10;
+
       // Card 3: Cơ chế kỹ thuật Minifilter
       int techCardH = 68;
       SolidBrush techBg(Palette::SurfaceSubtle);
@@ -2942,26 +3085,54 @@ void OnPaint(HWND hWnd) {
           g.DrawString(ev.FileName, -1, &subFont, fileRect, &rowFormat,
                        &fileTxt);
 
-          // Kết quả
-          if (ev.IsViolation) {
-            SolidBrush resTxt(Palette::Danger);
-            WCHAR actionResult[160];
-            StringCchPrintfW(actionResult, ARRAYSIZE(actionResult), L"%s · %s",
-                             ev.ActionStr, ev.ResultStr);
-            RectF actionRect((REAL)actionX, (REAL)(rowY + 6), (REAL)actionW,
-                             22.0f);
-            g.DrawString(actionResult, -1, &boldFont, actionRect, &rowFormat,
-                         &resTxt);
-          } else {
-            SolidBrush resTxt(Palette::Success);
-            WCHAR actionResult[160];
-            StringCchPrintfW(actionResult, ARRAYSIZE(actionResult), L"%s · %s",
-                             ev.ActionStr, ev.ResultStr);
-            RectF actionRect((REAL)actionX, (REAL)(rowY + 6), (REAL)actionW,
-                             22.0f);
-            g.DrawString(actionResult, -1, &boldFont, actionRect, &rowFormat,
-                         &resTxt);
+          // Kết quả: Huy hiệu phân loại sự kiện (F1, F2-PE, F2-Script, F5-Whitelist)
+          const BOOL isF2Script = (wcsstr(ev.ActionStr, L"Script") != NULL);
+          const BOOL isF2Pe = (wcsstr(ev.ActionStr, L"PE") != NULL || wcsstr(ev.ActionStr, L"thực thi") != NULL);
+          const BOOL isF5 = (wcsstr(ev.ActionStr, L"Whitelist") != NULL || wcsstr(ev.ActionStr, L"whitelist") != NULL);
+
+          Color tagBg = Palette::DangerSoft;
+          Color tagFg = Palette::Danger;
+          const WCHAR *tagText = L"F1 CHỐNG GHI";
+          if (isF2Pe) {
+            tagBg = Palette::DangerSoft;
+            tagFg = Palette::Danger;
+            tagText = L"F2 CHẶN PE";
+          } else if (isF2Script) {
+            tagBg = Palette::WarningSoft;
+            tagFg = Palette::Warning;
+            tagText = L"F2 SCRIPT";
+          } else if (isF5) {
+            tagBg = Palette::PrimarySoft;
+            tagFg = Palette::Primary;
+            tagText = L"F5 WHITELIST";
+          } else if (!ev.IsViolation) {
+            tagBg = Palette::SuccessSoft;
+            tagFg = Palette::Success;
+            tagText = L"HỢP LỆ";
           }
+
+          int tagW = 94;
+          SolidBrush tBg(tagBg);
+          Pen tBorder(tagFg, 1.0f);
+          DrawRoundedRect(g, &tBg, &tBorder, actionX, rowY + 5, tagW, 20, 4);
+
+          Font tagFont(L"Segoe UI", 9, FontStyleBold, UnitPixel);
+          SolidBrush tFg(tagFg);
+          StringFormat sfC;
+          sfC.SetAlignment(StringAlignmentCenter);
+          sfC.SetLineAlignment(StringAlignmentCenter);
+          RectF tagRect((REAL)actionX, (REAL)(rowY + 5), (REAL)tagW, 20.0f);
+          g.DrawString(tagText, -1, &tagFont, tagRect, &sfC, &tFg);
+
+          // Chi tiết hành vi và kết quả
+          SolidBrush resTxt(ev.IsViolation ? Palette::TextSecondary : Palette::Success);
+          WCHAR actionResult[160];
+          StringCchPrintfW(actionResult, ARRAYSIZE(actionResult), L"%s · %s",
+                           ev.ActionStr, ev.ResultStr);
+          RectF actionRect((REAL)(actionX + tagW + 8), (REAL)(rowY + 6),
+                           (REAL)(actionW - tagW - 8), 22.0f);
+          g.DrawString(actionResult, -1, &subFont, actionRect, &rowFormat,
+                       &resTxt);
 
           rowY += 34;
         }
