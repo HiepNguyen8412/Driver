@@ -516,16 +516,7 @@ static bool SendF5Command(DLP_F5_COMMAND &cmd) {
   if (cmd.Command == DlpCmdF5InspectVolume || cmd.Command == DlpCmdF5RetryVolume) {
     std::cout << "Volume origin=" << reply.Origin
               << " identity-state=" << reply.IdentityState
-              << " approved=" << (reply.Approved ? "YES" : "NO");
-    if (reply.Approved) {
-      if (reply.Permission == DlpF5PermReadWrite)
-        std::cout << " [Read-Write: Data allowed, virus execution blocked]";
-      else if (reply.Permission == DlpF5PermReadOnly)
-        std::cout << " [Read-Only: Write and execution blocked]";
-      else if (reply.Permission == DlpF5PermFull)
-        std::cout << " [Full-Access: IT full control]";
-    }
-    std::cout << "\n";
+              << " approved=" << (reply.Approved ? "YES" : "NO") << "\n";
     if (reply.IdentityState == 2) {
       reply.Identity[_countof(reply.Identity) - 1] = L'\0';
       std::cout << "PnP identity: " << WideToUtf8(reply.Identity) << "\n";
@@ -570,17 +561,6 @@ static bool RunF5Cli(int argc, char *argv[]) {
     }
     cmd.Command = (_stricmp(argv[2], "approve") == 0)
                       ? DlpCmdF5Approve : DlpCmdF5Revoke;
-    if (cmd.Command == DlpCmdF5Approve) {
-      cmd.Mode = DlpF5PermReadWrite; // Mac dinh: ReadWrite
-      if (argc >= 5) {
-        if (_stricmp(argv[4], "readonly") == 0)
-          cmd.Mode = DlpF5PermReadOnly;
-        else if (_stricmp(argv[4], "full") == 0)
-          cmd.Mode = DlpF5PermFull;
-        else if (_stricmp(argv[4], "readwrite") == 0)
-          cmd.Mode = DlpF5PermReadWrite;
-      }
-    }
   } else if (argc >= 4 && _stricmp(argv[2], "mode") == 0) {
     cmd.Command = DlpCmdF5SetMode;
     if (argc == 4 && _stricmp(argv[3], "disabled") == 0)
@@ -597,7 +577,7 @@ static bool RunF5Cli(int argc, char *argv[]) {
     }
   } else {
     std::cout << "Usage: DlpCli.exe f5 [status | inspect E: | retry E: | "
-                 "approve <PnP-ID> [readwrite|readonly|full] | revoke <PnP-ID> | "
+                 "approve <PnP-ID> | revoke <PnP-ID> | "
                  "mode disabled|audit|enforce --vm]\n";
     return false;
   }

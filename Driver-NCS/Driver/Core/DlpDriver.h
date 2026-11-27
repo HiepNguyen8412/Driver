@@ -170,7 +170,6 @@ typedef struct _DLP_GLOBAL_DATA {
   ULONG F5Generation;
   ULONG F5ApprovalCount;
   WCHAR F5Approvals[DLP_F5_MAX_APPROVALS][DLP_F5_ID_CHARS];
-  ULONG F5Permissions[DLP_F5_MAX_APPROVALS]; // Phân quyền chi tiết: ReadOnly (0), ReadWrite (1), Full (2)
 } DLP_GLOBAL_DATA, *PDLP_GLOBAL_DATA;
 
 extern DLP_GLOBAL_DATA g_DlpData;
@@ -266,10 +265,6 @@ VOID DlpF5ClassifyInWorker(_Inout_ PUSB_VOLUME_CONTEXT Ctx,
 BOOLEAN DlpF5ShouldDeny(_In_ PFLT_CALLBACK_DATA Data,
                         _In_ PCFLT_RELATED_OBJECTS FltObjects);
 BOOLEAN DlpF5ShouldVetoBypass(_In_ PCFLT_RELATED_OBJECTS FltObjects);
-BOOLEAN DlpF5GetVolumeApprovalState(_In_opt_ PUSB_VOLUME_CONTEXT Ctx,
-                                    _Out_opt_ PULONG OutPermission);
-BOOLEAN DlpF5GetVolumeApprovalStateFlt(_In_ PCFLT_RELATED_OBJECTS FltObjects,
-                                       _Out_opt_ PULONG OutPermission);
 NTSTATUS DlpF5HandleCommand(_In_ const DLP_F5_COMMAND *Command,
                             _Out_ DLP_F5_REPLY *Reply);
 

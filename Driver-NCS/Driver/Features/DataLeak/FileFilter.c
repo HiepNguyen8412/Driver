@@ -18,21 +18,7 @@ DlpPolicyAppliesFromContext(
 
     DLP_VOLUME_TYPE type = DLP_EXTRACT_TYPE(state);
     BOOLEAN enabled = (((ULONG)state & DLP_VOL_PROT_ENABLED) != 0);
-    if (type != DlpVolumeUsb || !enabled) {
-        return FALSE;
-    }
-
-    // Kiểm tra phân quyền chi tiết của thiết bị USB trong Feature 5 Whitelist:
-    // - DlpF5PermReadWrite (1) hoặc DlpF5PermFull (2): Cho phép ghi dữ liệu (miễn trừ F1 Write-Protection).
-    // - DlpF5PermReadOnly (0): Vẫn duy trì chặn ghi (F1 Write-Protection).
-    ULONG perm = DlpF5PermReadOnly;
-    if (DlpF5GetVolumeApprovalState(Ctx, &perm)) {
-        if (perm == DlpF5PermReadWrite || perm == DlpF5PermFull) {
-            return FALSE;
-        }
-    }
-
-    return TRUE;
+    return (type == DlpVolumeUsb) && enabled;
 }
 
 static BOOLEAN
