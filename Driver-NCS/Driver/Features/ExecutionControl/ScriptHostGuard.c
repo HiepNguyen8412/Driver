@@ -325,17 +325,10 @@ DlpScriptHostGuardPreCreate(
     DLP_VOLUME_TYPE volType = DLP_EXTRACT_TYPE(state);
     BOOLEAN isRemovable =
         (InterlockedCompareExchange(&volCtx->IsRemovableMedia, 0, 0) != 0);
-    BOOLEAN isApproved = DlpF5IsVolumeApproved(volCtx);
     FltReleaseContext(volCtx);
 
     // Nếu là ổ đĩa nội bộ (C:\, SSD/NVMe) -> Cho phép script chạy bình thường
     if (volType == DlpVolumeInternal) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    // Thiết bị USB đã được phê duyệt trong Feature 5 Whitelist (Trusted USB)
-    // được miễn trừ khỏi sự kiểm soát Script Host của Feature 2.
-    if (isApproved) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 

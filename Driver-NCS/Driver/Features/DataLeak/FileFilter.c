@@ -18,17 +18,7 @@ DlpPolicyAppliesFromContext(
 
     DLP_VOLUME_TYPE type = DLP_EXTRACT_TYPE(state);
     BOOLEAN enabled = (((ULONG)state & DLP_VOL_PROT_ENABLED) != 0);
-    if (type != DlpVolumeUsb || !enabled) {
-        return FALSE;
-    }
-
-    // Thiết bị USB đã được phê duyệt trong Feature 5 Whitelist (Trusted USB)
-    // được miễn trừ hoàn toàn khỏi chế độ Chống ghi (Read-Only) của Feature 1.
-    if (DlpF5IsVolumeApproved(Ctx)) {
-        return FALSE;
-    }
-
-    return TRUE;
+    return (type == DlpVolumeUsb) && enabled;
 }
 
 static BOOLEAN
